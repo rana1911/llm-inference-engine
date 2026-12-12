@@ -1,0 +1,6 @@
+build/
+models/
+*.safetensors
+*.bin
+__pycache__/
+.vscode/
