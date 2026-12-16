@@ -1,0 +1,76 @@
+cmake_minimum_required(VERSION 3.20)
+project(llm_engine CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug)
+endif()
+add_compile_options(-Wall -Wextra -Wpedantic)
+
+# Debug builds: catch memory errors and undefined behavior immediately.
+option(ENGINE_SANITIZE "Build with AddressSanitizer + UBSan" ON)
+if(ENGINE_SANITIZE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+  add_link_options(-fsanitize=address,undefined)
+endif()
+
+# nlohmann/json (header-only), downloaded at configure time.
+include(FetchContent)
+FetchContent_Declare(json
+  URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(json)
+
+# Core library
+add_library(engine
+  src/core/mmap_file.cpp
+  src/loader/safetensors.cpp
+  src/model/gpt2.cpp
+  src/tokenizer/bpe.cpp)
+target_include_directories(engine PUBLIC src)
+target_link_libraries(engine PUBLIC nlohmann_json::nlohmann_json)
+
+# Tools
+add_executable(inspect_weights tools/inspect_weights.cpp)
+target_link_libraries(inspect_weights PRIVATE engine)
+
+# Tests (run: python3 tests/make_safetensors_fixtures.py first, then ctest)
+enable_testing()
+add_executable(test_mmap tests/test_mmap.cpp)
+target_link_libraries(test_mmap PRIVATE engine)
+add_test(NAME mmap COMMAND test_mmap)
+add_executable(test_safetensors tests/test_safetensors.cpp)
+target_link_libraries(test_safetensors PRIVATE engine)
+add_test(NAME safetensors COMMAND test_safetensors)
+
+# GoogleTest, downloaded at configure time (used by the tests from Day 6 on).
+FetchContent_Declare(googletest
+  URL https://github.com/google/googletest/releases/download/v1.15.2/googletest-1.15.2.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(googletest)
+
+# Ops tests. The PyTorch comparisons need: python tools/dump_reference.py
+# (they read models/gpt2/ by default, or $ENGINE_GPT2_DIR, and skip if it's missing).
+add_executable(test_ops tests/test_ops.cpp)
+target_link_libraries(test_ops PRIVATE engine GTest::gtest_main)
+target_compile_definitions(test_ops PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME ops COMMAND test_ops)
+
+# GPT-2 model tests (Day 9). The PyTorch comparisons need the same files as test_ops.
+add_executable(test_gpt2 tests/test_gpt2.cpp)
+target_link_libraries(test_gpt2 PRIVATE engine GTest::gtest_main)
+target_compile_definitions(test_gpt2 PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME gpt2 COMMAND test_gpt2)
+
+# Save our logits for a hand comparison with PyTorch (tools/compare_logits.py).
+add_executable(dump_logits tools/dump_logits.cpp)
+target_link_libraries(dump_logits PRIVATE engine)
+
+# Tokenizer tests (Days 10-11). The GPT-2 vocabulary tests need vocab.json, merges.txt
+# and tokenizer_reference.json (python tools/dump_tokenizer_reference.py models/gpt2).
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(test_tokenizer PRIVATE engine GTest::gtest_main)
+target_compile_definitions(test_tokenizer PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME tokenizer COMMAND test_tokenizer)
