@@ -1,0 +1,231 @@
+#include "tokenizer/bpe.h"
+
+#include <fstream>
+#include <sstream>
+
+#include <nlohmann/json.hpp>
+
+namespace engine {
+
+namespace {
+
+// ---- UTF-8 ---------------------------------------------------------------------------
+// vocab.json is UTF-8, and its tokens are written with GPT-2's byte -> character table,
+// which uses code points up to U+0143. So decoding needs to walk UTF-8 code points.
+
+std::string utf8_encode(char32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s += static_cast<char>(cp);
+    } else if (cp < 0x800) {
+        s += static_cast<char>(0xC0 | (cp >> 6));
+        s += static_cast<char>(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        s += static_cast<char>(0xE0 | (cp >> 12));
+        s += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        s += static_cast<char>(0x80 | (cp & 0x3F));
+    } else {
+        s += static_cast<char>(0xF0 | (cp >> 18));
+        s += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        s += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        s += static_cast<char>(0x80 | (cp & 0x3F));
+    }
+    return s;
+}
+
+// Read one code point starting at s[i]; advances i. Returns nullopt for invalid UTF-8.
+std::optional<char32_t> utf8_next(std::string_view s, size_t& i) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    int len = b0 < 0x80 ? 1 : (b0 >> 5) == 0x6 ? 2 : (b0 >> 4) == 0xE ? 3 : (b0 >> 3) == 0x1E ? 4 : 0;
+    if (len == 0 || i + len > s.size()) return std::nullopt;
+    char32_t cp = len == 1 ? b0 : len == 2 ? (b0 & 0x1F) : len == 3 ? (b0 & 0x0F) : (b0 & 0x07);
+    for (int k = 1; k < len; ++k) {
+        const auto b = static_cast<unsigned char>(s[i + k]);
+        if ((b >> 6) != 0x2) return std::nullopt;
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    i += static_cast<size_t>(len);
+    return cp;
+}
+
+// ---- GPT-2's byte <-> printable character table ---------------------------------------
+// A direct port of bytes_to_unicode() in OpenAI's gpt-2/src/encoder.py.
+
+struct ByteTable {
+    std::array<char32_t, 256> byte_to_cp{};
+    std::array<std::string, 256> byte_to_str;
+    std::unordered_map<char32_t, uint8_t> cp_to_byte;
+
+    ByteTable() {
+        auto printable = [](int b) {
+            return (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
+        };
+        char32_t next = 256;  // the non-printable bytes get U+0100, U+0101, ... in byte order
+        for (int b = 0; b < 256; ++b) {
+            byte_to_cp[b] = printable(b) ? static_cast<char32_t>(b) : next++;
+            byte_to_str[b] = utf8_encode(byte_to_cp[b]);
+            cp_to_byte[byte_to_cp[b]] = static_cast<uint8_t>(b);
+        }
+    }
+};
+
+const ByteTable& byte_table() {
+    static const ByteTable table;  // built once, thread-safe (C++11 static init)
+    return table;
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw TokenizerError("can't open " + path);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+}  // namespace
+
+// ---- Loading ---------------------------------------------------------------------------
+
+BpeTokenizer::BpeTokenizer(const std::string& vocab_json_path,
+                           const std::string& merges_txt_path) {
+    load_vocab(vocab_json_path);
+    load_merges(merges_txt_path);
+}
+
+BpeTokenizer BpeTokenizer::from_dir(const std::string& dir) {
+    const std::string d = (dir.empty() || dir.back() == '/') ? dir : dir + "/";
+    return BpeTokenizer(d + "vocab.json", d + "merges.txt");
+}
+
+void BpeTokenizer::load_vocab(const std::string& path) {
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(read_file(path));
+    } catch (const nlohmann::json::parse_error& e) {
+        throw TokenizerError(path + ": invalid JSON: " + e.what());
+    }
+    if (!j.is_object() || j.empty())
+        throw TokenizerError(path + ": expected a JSON object of token -> id");
+
+    // Ids must be exactly 0 .. N-1, each used once, so they can index a vector.
+    const size_t n = j.size();
+    id_to_token_.assign(n, std::string());
+    id_to_bytes_.assign(n, std::string());
+    std::vector<bool> seen(n, false);
+    token_to_id_.reserve(n);
+    const ByteTable& table = byte_table();
+
+    for (const auto& [token, value] : j.items()) {
+        if (!value.is_number_integer())
+            throw TokenizerError(path + ": id of token '" + token + "' is not an integer");
+        const int64_t id = value.get<int64_t>();
+        if (id < 0 || id >= static_cast<int64_t>(n))
+            throw TokenizerError(path + ": token '" + token + "' has id " + std::to_string(id) +
+                                 ", but ids must be 0.." + std::to_string(n - 1));
+        if (seen[static_cast<size_t>(id)])
+            throw TokenizerError(path + ": id " + std::to_string(id) + " is used twice");
+        seen[static_cast<size_t>(id)] = true;
+
+        // Decode the token's characters back to bytes once, now, so decoding later
+        // is just string concatenation. Any character outside the 256-entry table
+        // means this isn't a GPT-2 style byte-level vocabulary.
+        std::string bytes;
+        for (size_t i = 0; i < token.size();) {
+            const auto cp = utf8_next(token, i);
+            const auto it = cp ? table.cp_to_byte.find(*cp) : table.cp_to_byte.end();
+            if (it == table.cp_to_byte.end())
+                throw TokenizerError(path + ": token '" + token +
+                                     "' contains a character that isn't in GPT-2's byte table");
+            bytes += static_cast<char>(it->second);
+        }
+        if (bytes.empty()) throw TokenizerError(path + ": empty token string");
+
+        id_to_token_[static_cast<size_t>(id)] = token;
+        id_to_bytes_[static_cast<size_t>(id)] = std::move(bytes);
+        token_to_id_.emplace(token, static_cast<int32_t>(id));
+    }
+}
+
+void BpeTokenizer::load_merges(const std::string& path) {
+    const std::string text = read_file(path);
+    std::istringstream lines(text);
+    std::string line;
+    int64_t line_no = 0;
+    while (std::getline(lines, line)) {
+        ++line_no;
+        if (!line.empty() && line.back() == '\r') line.pop_back();  // Windows line endings
+        if (line.empty() || line.rfind("#version", 0) == 0) continue;
+
+        // "left right": exactly one space (tokens never contain a real space, since
+        // GPT-2 writes the space byte as 'Ġ').
+        const size_t sp = line.find(' ');
+        if (sp == std::string::npos || sp == 0 || sp + 1 == line.size() ||
+            line.find(' ', sp + 1) != std::string::npos)
+            throw TokenizerError(path + ":" + std::to_string(line_no) +
+                                 ": expected 'left right', got '" + line + "'");
+        const std::string_view left(line.data(), sp), right(line.data() + sp + 1, line.size() - sp - 1);
+
+        // Every merge must produce a token that exists in the vocabulary; otherwise
+        // encode would create ids that don't exist. Checking here catches a
+        // vocab.json and merges.txt from different models.
+        if (!token_to_id_.count(std::string(left)) || !token_to_id_.count(std::string(right)) ||
+            !token_to_id_.count(std::string(left) + std::string(right)))
+            throw TokenizerError(path + ":" + std::to_string(line_no) + ": merge '" + line +
+                                 "' uses or produces a token that isn't in vocab.json");
+
+        const auto rank = static_cast<int32_t>(merge_ranks_.size());
+        if (!merge_ranks_.emplace(line, rank).second)
+            throw TokenizerError(path + ":" + std::to_string(line_no) + ": duplicate merge '" + line + "'");
+    }
+    if (merge_ranks_.empty()) throw TokenizerError(path + ": no merge rules found");
+}
+
+// ---- Lookups and decoding ----------------------------------------------------------------
+
+void BpeTokenizer::check_id(int32_t id) const {
+    if (id < 0 || id >= static_cast<int32_t>(id_to_token_.size()))
+        throw std::out_of_range("token id " + std::to_string(id) + " is outside 0.." +
+                                std::to_string(id_to_token_.size() - 1));
+}
+
+const std::string& BpeTokenizer::token_bytes(int32_t id) const {
+    check_id(id);
+    return id_to_bytes_[static_cast<size_t>(id)];
+}
+
+const std::string& BpeTokenizer::token_string(int32_t id) const {
+    check_id(id);
+    return id_to_token_[static_cast<size_t>(id)];
+}
+
+std::optional<int32_t> BpeTokenizer::token_id(std::string_view token_string) const {
+    const auto it = token_to_id_.find(std::string(token_string));
+    if (it == token_to_id_.end()) return std::nullopt;
+    return it->second;
+}
+
+std::string BpeTokenizer::merge_key(std::string_view left, std::string_view right) {
+    std::string k;
+    k.reserve(left.size() + 1 + right.size());
+    k.append(left).append(1, ' ').append(right);
+    return k;
+}
+
+std::optional<int32_t> BpeTokenizer::merge_rank(std::string_view left, std::string_view right) const {
+    const auto it = merge_ranks_.find(merge_key(left, right));
+    if (it == merge_ranks_.end()) return std::nullopt;
+    return it->second;
+}
+
+std::string BpeTokenizer::decode(std::span<const int32_t> ids) const {
+    for (int32_t id : ids) check_id(id);  // check everything first: no partial output on error
+    std::string out;
+    for (int32_t id : ids) out += id_to_bytes_[static_cast<size_t>(id)];
+    return out;
+}
+
+const std::string& BpeTokenizer::byte_to_string(uint8_t byte) {
+    return byte_table().byte_to_str[byte];
+}
+
+}  // namespace engine
