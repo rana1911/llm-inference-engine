@@ -1,0 +1,207 @@
+#include "model/gpt2.h"
+
+#include <string>
+
+#include "ops/activations.h"
+#include "ops/attention.h"
+#include "ops/matmul.h"
+#include "ops/norm.h"
+
+namespace engine {
+
+namespace {
+
+std::string shape_string(std::initializer_list<int64_t> shape) {
+    std::string s = "[";
+    bool first = true;
+    for (int64_t d : shape) {
+        if (!first) s += ", ";
+        s += std::to_string(d);
+        first = false;
+    }
+    return s + "]";
+}
+
+std::string join_path(const std::string& dir, const char* file) {
+    if (dir.empty() || dir.back() == '/') return dir + file;
+    return dir + "/" + file;
+}
+
+void require_input(bool ok, const std::string& what) {
+    if (!ok) throw std::invalid_argument("Gpt2::forward: " + what);
+}
+
+}  // namespace
+
+// ---- Loading -----------------------------------------------------------------------
+
+Gpt2::Gpt2(const std::string& model_dir)
+    : Gpt2(join_path(model_dir, "config.json"), join_path(model_dir, "model.safetensors")) {}
+
+Gpt2::Gpt2(const std::string& config_path, const std::string& weights_path)
+    : cfg_(load_config(config_path)), file_(weights_path) {
+    load_weights();
+}
+
+const float* Gpt2::weight(const std::string& name, std::initializer_list<int64_t> shape,
+                          bool use_prefix) {
+    const std::string full = (use_prefix ? prefix_ : std::string()) + name;
+    if (!file_.contains(full))
+        throw ModelLoadError(file_.path() + ": missing weight '" + full + "' (needed by " +
+                             cfg_.describe() + ")");
+    const Tensor& t = file_.get(full);
+
+    // The shape must match what config.json implies, dimension by dimension. A
+    // mismatch means the weights and config belong to different models; catching it
+    // here gives a clear message instead of garbage output or a crash in forward().
+    bool ok = t.ndim() == shape.size();
+    size_t i = 0;
+    for (int64_t d : shape) ok = ok && t.size(i++) == d;
+    if (!ok)
+        throw ModelLoadError(file_.path() + ": weight '" + full + "' is " + t.describe() +
+                             ", expected " + shape_string(shape) + " for " + cfg_.describe());
+
+    switch (t.dtype()) {
+        case DType::F32:
+            return t.data<float>();
+        case DType::F16:
+        case DType::BF16:
+            // Not needed for GPT-2 (stored as F32), but keeps half-precision files usable.
+            converted_.push_back(to_f32(t));
+            return converted_.back().data<float>();
+        case DType::I8:
+            break;
+    }
+    throw ModelLoadError(file_.path() + ": weight '" + full + "' has dtype " +
+                         dtype_name(t.dtype()) + ", which can't be used as float weights");
+}
+
+void Gpt2::load_weights() {
+    // Which naming style does this file use?
+    if (file_.contains("wte.weight"))
+        prefix_ = "";
+    else if (file_.contains("transformer.wte.weight"))
+        prefix_ = "transformer.";
+    else
+        throw ModelLoadError(file_.path() +
+                             ": no 'wte.weight' or 'transformer.wte.weight': is this a GPT-2 "
+                             "weights file?");
+
+    const int64_t V = cfg_.vocab_size, P = cfg_.max_seq_len, C = cfg_.dim,
+                  H = cfg_.hidden_dim;
+
+    wte_ = weight("wte.weight", {V, C});
+    wpe_ = weight("wpe.weight", {P, C});
+
+    layers_.reserve(static_cast<size_t>(cfg_.n_layers));
+    for (int64_t l = 0; l < cfg_.n_layers; ++l) {
+        const std::string p = "h." + std::to_string(l) + ".";
+        LayerWeights w{};
+        w.ln_1_w = weight(p + "ln_1.weight", {C});
+        w.ln_1_b = weight(p + "ln_1.bias", {C});
+        w.c_attn_w = weight(p + "attn.c_attn.weight", {C, 3 * C});
+        w.c_attn_b = weight(p + "attn.c_attn.bias", {3 * C});
+        w.attn_proj_w = weight(p + "attn.c_proj.weight", {C, C});
+        w.attn_proj_b = weight(p + "attn.c_proj.bias", {C});
+        w.ln_2_w = weight(p + "ln_2.weight", {C});
+        w.ln_2_b = weight(p + "ln_2.bias", {C});
+        w.c_fc_w = weight(p + "mlp.c_fc.weight", {C, H});
+        w.c_fc_b = weight(p + "mlp.c_fc.bias", {H});
+        w.mlp_proj_w = weight(p + "mlp.c_proj.weight", {H, C});
+        w.mlp_proj_b = weight(p + "mlp.c_proj.bias", {C});
+        layers_.push_back(w);
+    }
+
+    ln_f_w_ = weight("ln_f.weight", {C});
+    ln_f_b_ = weight("ln_f.bias", {C});
+
+    // GPT-2 ties the output layer to the token embeddings: logits = x @ wte^T. A model
+    // with untied embeddings stores a separate lm_head.weight (never under the prefix).
+    lm_head_ = cfg_.tie_embeddings ? wte_ : weight("lm_head.weight", {V, C}, false);
+}
+
+RunState Gpt2::make_run_state(int64_t max_tokens) const {
+    if (max_tokens == 0) max_tokens = cfg_.max_seq_len;
+    if (max_tokens < 0 || max_tokens > cfg_.max_seq_len)
+        throw std::invalid_argument("Gpt2::make_run_state: max_tokens must be 1.." +
+                                    std::to_string(cfg_.max_seq_len) + ", got " +
+                                    std::to_string(max_tokens));
+    return RunState(max_tokens, cfg_.dim, cfg_.hidden_dim);
+}
+
+// ---- Forward pass ------------------------------------------------------------------------
+
+void Gpt2::forward(std::span<const int32_t> tokens, RunState& s,
+                   std::span<float> logits) const {
+    const int64_t T = static_cast<int64_t>(tokens.size());
+    const int64_t V = cfg_.vocab_size, C = cfg_.dim, H = cfg_.hidden_dim;
+
+    // ---- Check the input once, up front (cheap compared to the forward pass) ----
+    require_input(T > 0, "no tokens");
+    require_input(T <= cfg_.max_seq_len,
+                  std::to_string(T) + " tokens, but the model's context is " +
+                      std::to_string(cfg_.max_seq_len));
+    require_input(T <= s.max_tokens, std::to_string(T) +
+                                         " tokens, but the RunState was made for at most " +
+                                         std::to_string(s.max_tokens));
+    require_input(s.x.size(1) == C && s.hidden.size(1) == H,
+                  "the RunState was made for a different model");
+    const bool all_positions = static_cast<int64_t>(logits.size()) == T * V;
+    require_input(static_cast<int64_t>(logits.size()) == V || all_positions,
+                  "logits has " + std::to_string(logits.size()) + " floats, expected " +
+                      std::to_string(V) + " (last position) or " + std::to_string(T * V) +
+                      " (every position)");
+    for (int64_t t = 0; t < T; ++t)
+        require_input(tokens[t] >= 0 && tokens[t] < V,
+                      "token id " + std::to_string(tokens[t]) + " at position " +
+                          std::to_string(t) + " is outside 0.." + std::to_string(V - 1));
+
+    float* x = s.x.data<float>();
+    float* xn = s.xn.data<float>();
+    float* qkv = s.qkv.data<float>();
+    float* att = s.att.data<float>();
+    float* y = s.y.data<float>();
+    float* proj = s.proj.data<float>();
+    float* hid = s.hidden.data<float>();
+    const float eps = cfg_.norm_eps;
+
+    // ---- 1. Embeddings: x[t] = wte[token t] + wpe[t] ----
+    for (int64_t t = 0; t < T; ++t) {
+        const float* te = wte_ + static_cast<int64_t>(tokens[t]) * C;
+        const float* pe = wpe_ + t * C;
+        float* xt = x + t * C;
+        for (int64_t i = 0; i < C; ++i) xt[i] = te[i] + pe[i];
+    }
+
+    // ---- 2. Transformer blocks ----
+    for (int64_t l = 0; l < cfg_.n_layers; ++l) {
+        const LayerWeights& w = layers_[static_cast<size_t>(l)];
+
+        // Attention half: x = x + c_proj(attention(c_attn(ln_1(x))))
+        ops::layernorm(xn, x, w.ln_1_w, w.ln_1_b, T, C, eps);
+        ops::matmul(qkv, xn, w.c_attn_w, w.c_attn_b, T, C, 3 * C);
+        ops::causal_self_attention(y, qkv, att, T, C, cfg_.n_heads);
+        ops::matmul(proj, y, w.attn_proj_w, w.attn_proj_b, T, C, C);
+        for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
+
+        // MLP half: x = x + mlp_proj(gelu(c_fc(ln_2(x))))
+        ops::layernorm(xn, x, w.ln_2_w, w.ln_2_b, T, C, eps);
+        ops::matmul(hid, xn, w.c_fc_w, w.c_fc_b, T, C, H);
+        ops::gelu_tanh(hid, hid, T * H);
+        ops::matmul(proj, hid, w.mlp_proj_w, w.mlp_proj_b, T, H, C);
+        for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
+
+        if (s.after_layer) s.after_layer(l, x, T);
+    }
+
+    // ---- 3. Final LayerNorm + output layer ----
+    // Generation only needs the scores after the LAST token, so by default only that
+    // row goes through ln_f and the [V, C] output matmul (the most expensive single
+    // matmul in GPT-2: 50257 x 768).
+    const int64_t first = all_positions ? 0 : T - 1;
+    const int64_t rows = T - first;
+    ops::layernorm(xn + first * C, x + first * C, ln_f_w_, ln_f_b_, rows, C, eps);
+    ops::matmul_bt(logits.data(), xn + first * C, lm_head_, nullptr, rows, C, V);
+}
+
+}  // namespace engine

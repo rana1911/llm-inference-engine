@@ -1,0 +1,98 @@
+#pragma once
+// gpt2.h — GPT-2 (any size) running on llm-engine's ops.
+//
+// Loading (constructor), once:
+//   1. read config.json                     -> how many layers, dim, heads, ...
+//   2. map model.safetensors                -> all weights, zero-copy
+//   3. look up every weight by name and check its shape against the config,
+//      keeping a raw pointer to each        -> forward() never searches or checks again
+//
+// forward(), every call, for tokens t = 0..T-1:
+//     x = wte[token] + wpe[t]                              embeddings      [T, C]
+//     for each of the n_layers blocks:
+//         x = x + c_proj( attention( c_attn( ln_1(x) ) ) )
+//         x = x + mlp_proj( gelu( c_fc( ln_2(x) ) ) )
+//     logits = ln_f(x) @ wte^T                             output layer    [T, V]
+//
+// Weight names: the original GPT-2 file uses "h.0.ln_1.weight"; files saved by
+// transformers' save_pretrained use "transformer.h.0.ln_1.weight". Both are accepted.
+// Unused tensors in the file (e.g. the stored causal masks "h.N.attn.bias") are ignored.
+
+#include <cstdint>
+#include <initializer_list>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/tensor.h"
+#include "loader/config.h"
+#include "loader/safetensors.h"
+#include "model/model.h"
+#include "runtime/run_state.h"
+
+namespace engine {
+
+class ModelLoadError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class Gpt2 final : public Model {
+public:
+    // A directory containing config.json and model.safetensors (e.g. "models/gpt2").
+    explicit Gpt2(const std::string& model_dir);
+    Gpt2(const std::string& config_path, const std::string& weights_path);
+
+    // Move-only (it owns the mapped weights file). Moving keeps every weight pointer
+    // valid: the mapping and any owned copies don't change address.
+    Gpt2(Gpt2&&) noexcept = default;
+    Gpt2& operator=(Gpt2&&) noexcept = default;
+    Gpt2(const Gpt2&) = delete;
+    Gpt2& operator=(const Gpt2&) = delete;
+
+    const ModelConfig& config() const override { return cfg_; }
+    RunState make_run_state(int64_t max_tokens = 0) const override;
+    void forward(std::span<const int32_t> tokens, RunState& state,
+                 std::span<float> logits) const override;
+
+    // "" or "transformer." — which naming style the weights file uses.
+    const std::string& weight_prefix() const { return prefix_; }
+    const SafeTensors& weights_file() const { return file_; }
+
+private:
+    // Pointers to one block's weights. Shapes (C = dim, H = hidden_dim):
+    struct LayerWeights {
+        const float* ln_1_w;       // [C]
+        const float* ln_1_b;       // [C]
+        const float* c_attn_w;     // [C, 3C]   Q, K, V for all heads
+        const float* c_attn_b;     // [3C]
+        const float* attn_proj_w;  // [C, C]    attention output projection
+        const float* attn_proj_b;  // [C]
+        const float* ln_2_w;       // [C]
+        const float* ln_2_b;       // [C]
+        const float* c_fc_w;       // [C, H]    MLP up
+        const float* c_fc_b;       // [H]
+        const float* mlp_proj_w;   // [H, C]    MLP down
+        const float* mlp_proj_b;   // [C]
+    };
+
+    void load_weights();
+    // Find a tensor, check its shape, return its data as F32.
+    const float* weight(const std::string& name, std::initializer_list<int64_t> shape,
+                        bool use_prefix = true);
+
+    ModelConfig cfg_;
+    SafeTensors file_;
+    std::string prefix_;
+    std::vector<Tensor> converted_;  // F32 copies of any F16/BF16 weights (GPT-2: none)
+
+    const float* wte_ = nullptr;      // [V, C]  token embeddings
+    const float* wpe_ = nullptr;      // [P, C]  position embeddings
+    const float* ln_f_w_ = nullptr;   // [C]
+    const float* ln_f_b_ = nullptr;   // [C]
+    const float* lm_head_ = nullptr;  // [V, C]  = wte_ when embeddings are tied (GPT-2)
+    std::vector<LayerWeights> layers_;
+};
+
+}  // namespace engine

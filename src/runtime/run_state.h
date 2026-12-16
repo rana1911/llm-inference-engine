@@ -1,0 +1,54 @@
+#pragma once
+// run_state.h — the scratch buffers ("activations") one forward pass works in.
+//
+// Weights never change; these buffers hold the numbers flowing through the model.
+// They are allocated ONCE, sized for the longest input you plan to run, and reused
+// by every layer and every call: there is no allocation inside forward().
+//
+// For T tokens, dim C and MLP size H (GPT-2 small: C = 768, H = 3072):
+//
+//     x       [T, C]    residual stream: the running hidden state of every token
+//     xn      [T, C]    LayerNorm output (input to attention / MLP / logits)
+//     qkv     [T, 3C]   queries, keys, values of all heads
+//     att     [T]       attention scores of one (token, head) pair
+//     y       [T, C]    attention output, all heads side by side
+//     proj    [T, C]    output of a projection, before it's added to x
+//     hidden  [T, H]    MLP hidden layer (after c_fc, then GELU in place)
+//
+// GPT-2 small at T = 1024: about 8.7M floats = 35 MB.
+
+#include <cstdint>
+#include <functional>
+#include <stdexcept>
+
+#include "core/tensor.h"
+
+namespace engine {
+
+struct RunState {
+    RunState(int64_t max_tokens_, int64_t dim, int64_t hidden_dim)
+        : max_tokens(max_tokens_),
+          x(Tensor::zeros({checked(max_tokens_), dim})),
+          xn(Tensor::zeros({max_tokens_, dim})),
+          qkv(Tensor::zeros({max_tokens_, 3 * dim})),
+          att(Tensor::zeros({max_tokens_})),
+          y(Tensor::zeros({max_tokens_, dim})),
+          proj(Tensor::zeros({max_tokens_, dim})),
+          hidden(Tensor::zeros({max_tokens_, hidden_dim})) {}
+
+    int64_t max_tokens;  // the most tokens one forward() call can take with this state
+    Tensor x, xn, qkv, att, y, proj, hidden;
+
+    // Optional debugging hook: if set, forward() calls it after every transformer block
+    // with the block index and the residual stream x (first T rows are valid). Used by
+    // the tests to find the first layer that disagrees with PyTorch. Empty by default.
+    std::function<void(int64_t layer, const float* x, int64_t T)> after_layer;
+
+private:
+    static int64_t checked(int64_t n) {
+        if (n <= 0) throw std::invalid_argument("RunState: max_tokens must be positive");
+        return n;
+    }
+};
+
+}  // namespace engine
