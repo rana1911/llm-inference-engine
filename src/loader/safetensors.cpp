@@ -26,7 +26,7 @@ uint64_t read_u64_le(const std::byte* p) {
     uint64_t v;
     std::memcpy(&v, p, sizeof v);
     if constexpr (std::endian::native == std::endian::big) {
-        v = __builtin_bswap64(v);
+        v = __builtin_bswap64(v); //reverse as the bytes are stored most-significant first in big-endian systems
     }
     return v;
 }
