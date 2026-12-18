@@ -69,6 +69,17 @@ public:
 
     // Allocate a new, zero-filled tensor that owns its (aligned) memory.
     static Tensor zeros(std::initializer_list<int64_t> shape, DType dtype = DType::F32) {
+        return zeros_impl(shape, dtype);
+    }
+
+    // Same, but with the shape given as a runtime list (used by the safetensors loader).
+    static Tensor zeros(std::span<const int64_t> shape, DType dtype) {
+        return zeros_impl(shape, dtype);
+    }
+
+private:
+    template <typename Range>
+    static Tensor zeros_impl(const Range& shape, DType dtype) {
         Tensor t;
         t.set_shape(shape);
         t.dtype_ = dtype;
@@ -83,6 +94,7 @@ public:
         return t;
     }
 
+public:
     // Wrap existing memory WITHOUT taking ownership (e.g. weights inside an mmap).
     // The caller must keep that memory alive for as long as the view is used.
     static Tensor view_of(void* data, std::initializer_list<int64_t> shape,

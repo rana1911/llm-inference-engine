@@ -106,12 +106,38 @@ int main(){
   expect_error("bad_dtype.safetensors",     "unsupported dtype 'F64'");
   expect_error("bad_5d.safetensors",        "at most 4");
   expect_error("bad_missing.safetensors",   "must have dtype, shape and data_offsets");
-  expect_error("bad_align.safetensors",     "not aligned");
   expect_error("bad_negative.safetensors",  "non-negative");
   expect_error("bad_truncated.safetensors", "out of range");
   // missing file -> std::system_error from MmapFile
   bool threw = false; try { SafeTensors x("/tmp/st/nope.safetensors"); } catch (const std::system_error&) { threw = true; }
   CHECK(threw);
+
+  // ---- 5. Unaligned files load, with the right values, as aligned copies -------------
+  printf("unaligned files:\n");
+  {
+    auto ex = load_json("/tmp/st/unaligned.expect.json");
+    SafeTensors u("/tmp/st/unaligned_header.safetensors");
+    CHECK(u.copied_tensors() == 2);                       // both tensors were unaligned
+    const Tensor& a = u.get("a");
+    CHECK(a.ndim() == 2 && a.size(0) == 2 && a.size(1) == 3 && a.owns_data());
+    CHECK(reinterpret_cast<uintptr_t>(a.raw()) % 64 == 0);  // copy is 64-byte aligned
+    for (int i = 0; i < 6; ++i) CHECK(a.data<float>()[i] == ex["a"][i].get<float>());
+    Tensor b = to_f32(u.get("b"));
+    for (int i = 0; i < 4; ++i) CHECK(b.data<float>()[i] == ex["b"][i].get<float>());
+    printf("  ok  unaligned_header.safetensors -> %zu tensors copied, values match\n", u.copied_tensors());
+
+    SafeTensors v("/tmp/st/unaligned_tensor.safetensors");
+    CHECK(v.copied_tensors() == 1);                       // only "odd" was copied
+    CHECK(!v.get("ok").owns_data() && v.get("odd").owns_data());
+    for (int i = 0; i < 2; ++i) CHECK(v.get("ok").data<float>()[i] == ex["ok"][i].get<float>());
+    for (int i = 0; i < 3; ++i) CHECK(v.get("odd").data<float>()[i] == ex["odd"][i].get<float>());
+    SafeTensors moved(std::move(v));                      // owned copies survive a move
+    CHECK(moved.get("odd").data<float>()[2] == ex["odd"][2].get<float>());
+    printf("  ok  unaligned_tensor.safetensors -> 1 copied, 1 zero-copy, values match\n");
+
+    SafeTensors g("/tmp/st/gpt2_like.safetensors");       // aligned file: nothing copied
+    CHECK(g.copied_tensors() == 0 && !g.get("wte.weight").owns_data());
+  }
 
   printf(fails ? "%d FAILURES\n" : "ALL TESTS PASSED\n", fails);
   return fails;

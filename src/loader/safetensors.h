@@ -57,8 +57,10 @@ public:
 
     bool contains(const std::string& name) const { return tensors_.count(name) != 0; }
 
-    // The tensor as a non-owning view into the mapped file. Throws
-    // SafeTensorsError listing similar names if `name` doesn't exist.
+    // The tensor: a non-owning view into the mapped file, or, if the file stores it
+    // at an unaligned address, an aligned copy owned by this object. Either way it
+    // stays valid as long as this SafeTensors does. Throws SafeTensorsError listing
+    // similar names if `name` doesn't exist.
     const Tensor& get(const std::string& name) const;
 
     // Tensor names in the order their data appears in the file.
@@ -75,6 +77,8 @@ public:
     size_t file_size() const { return file_.size(); }
     // Total number of parameters (elements) across all tensors.
     int64_t total_elements() const;
+    // How many tensors were unaligned in the file and had to be copied (0 = all zero-copy).
+    size_t copied_tensors() const { return copied_tensors_; }
 
     // One line per tensor: "wte.weight  [50257, 768] F32", plus a total.
     std::string summary() const;
@@ -85,6 +89,7 @@ public:
 private:
     MmapFile file_;
     uint64_t header_size_ = 0;
+    size_t copied_tensors_ = 0;
     std::unordered_map<std::string, Tensor> tensors_;
     std::vector<std::string> names_;
     std::map<std::string, std::string> metadata_;

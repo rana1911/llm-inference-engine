@@ -26,7 +26,7 @@ uint64_t read_u64_le(const std::byte* p) {
     uint64_t v;
     std::memcpy(&v, p, sizeof v);
     if constexpr (std::endian::native == std::endian::big) {
-        v = __builtin_bswap64(v); //reverse as the bytes are stored most-significant first in big-endian systems
+        v = __builtin_bswap64(v);
     }
     return v;
 }
@@ -134,15 +134,24 @@ SafeTensors::SafeTensors(const std::string& path) : file_(path) {
                            " doesn't match shape x dtype (" + std::to_string(numel) + " x " +
                            std::to_string(dtype_size(dtype)) + " bytes)");
 
-        // Alignment: reading a float from an address that isn't a multiple of 4
-        // is undefined behavior in C++ (and slower). Real files are aligned.
+        // Alignment: reading a float from an address that isn't a multiple of 4 is
+        // undefined behavior in C++ (and breaks aligned SIMD loads later). Most files
+        // are aligned, but older ones are not: the original GPT-2 file's header length
+        // isn't padded, so its whole data section starts at an odd offset.
         const std::byte* start = data_begin + begin;
-        if (reinterpret_cast<uintptr_t>(start) % dtype_size(dtype) != 0)
-            fail(path, where + ": data is not aligned to " + std::to_string(dtype_size(dtype)) + " bytes");
-
-        // Zero-copy view. const_cast: Tensor::view_of takes a non-const pointer;
-        // the mapping is read-only, so any accidental write crashes immediately.
-        Tensor t = Tensor::view_of(const_cast<std::byte*>(start), std::span<const int64_t>(shape), dtype);
+        const auto shape_span = std::span<const int64_t>(shape);
+        Tensor t;
+        if (reinterpret_cast<uintptr_t>(start) % dtype_size(dtype) == 0) {
+            // Zero-copy view. const_cast: Tensor::view_of takes a non-const pointer;
+            // the mapping is read-only, so any accidental write crashes immediately.
+            t = Tensor::view_of(const_cast<std::byte*>(start), shape_span, dtype);
+        } else {
+            // Unaligned in the file: copy it once into 64-byte-aligned memory that the
+            // Tensor owns. memcpy is allowed to read from any address.
+            t = Tensor::zeros(shape_span, dtype);
+            if (t.nbytes() > 0) std::memcpy(t.raw(), start, t.nbytes());
+            ++copied_tensors_;
+        }
         tensors_.emplace(name, std::move(t));
         order.emplace_back(begin, name);
     }
@@ -184,6 +193,10 @@ std::string SafeTensors::summary() const {
     }
     os << names_.size() << " tensors, " << total_elements() << " parameters, "
        << file_.size() / (1024.0 * 1024.0) << " MB\n";
+    if (copied_tensors_ > 0)
+        os << "note: " << copied_tensors_ << " of " << names_.size()
+           << " tensors are stored unaligned in the file, so they were copied into "
+              "aligned memory instead of being used in place\n";
     return os.str();
 }
 

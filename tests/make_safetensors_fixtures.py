@@ -1,9 +1,10 @@
 # Writes test .safetensors files into /tmp/st using the official library,
 # plus hand-made BF16 and deliberately broken files.
-import json, struct, numpy as np
+import json, os, struct, numpy as np
 from safetensors.numpy import save_file
 
 out = "/tmp/st/"
+os.makedirs(out, exist_ok=True)  # create the folder on first run
 rng = np.random.default_rng(0)
 
 # 1. GPT-2 small layout: exact Hugging Face names and shapes (F32, random values)
@@ -64,8 +65,28 @@ write_raw("bad_size.safetensors", {"w": {"dtype": "F32", "shape": [3], "data_off
 write_raw("bad_dtype.safetensors", {"w": {"dtype": "F64", "shape": [2], "data_offsets": [0, 16]}}, four)
 write_raw("bad_5d.safetensors", {"w": {"dtype": "F32", "shape": [1,1,1,1,4], "data_offsets": [0, 16]}}, four)
 write_raw("bad_missing.safetensors", {"w": {"dtype": "F32", "shape": [4]}}, four)
-write_raw("bad_align.safetensors", {"w": {"dtype": "F32", "shape": [3], "data_offsets": [1, 13]}}, b"\0" + four[:12] + b"\0\0\0")
 write_raw("bad_negative.safetensors", {"w": {"dtype": "F32", "shape": [-4], "data_offsets": [0, 16]}}, four)
 # truncated download: valid header, data cut short
 src = open(out+"dtypes.safetensors","rb").read(); open(out+"bad_truncated.safetensors","wb").write(src[:-5])
+
+# 5. Unaligned files: these must LOAD (the loader copies such tensors into aligned memory).
+# (a) Like the original GPT-2 file: the header length isn't padded, so the whole data
+#     section, and therefore every tensor, starts at an address that isn't a multiple of 4.
+f32 = np.array([1.5, -2.25, 3.0, 4.75, 1e-8, -7.0], dtype=np.float32)
+f16 = np.array([0.5, -1.0, 2.0, 65504.0], dtype=np.float16)
+hdr = {"a": {"dtype": "F32", "shape": [2, 3], "data_offsets": [0, 24]},
+       "b": {"dtype": "F16", "shape": [4], "data_offsets": [24, 32]},
+       "__metadata__": {"pad": ""}}
+while (8 + len(json.dumps(hdr, separators=(",", ":")))) % 4 != 1:  # force an odd data start
+    hdr["__metadata__"]["pad"] += "x"
+write_raw("unaligned_header.safetensors", hdr, f32.tobytes() + f16.tobytes(), pad=False)
+# (b) Aligned header, but one tensor placed at an odd offset (and one aligned tensor).
+write_raw("unaligned_tensor.safetensors",
+          {"ok": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]},
+           "odd": {"dtype": "F32", "shape": [3], "data_offsets": [9, 21]}},
+          f32[:2].tobytes() + b"\0" + f32[2:5].tobytes() + b"\0\0\0")
+json.dump({"a": f32.tolist(), "b": f16.astype(np.float32).tolist(),
+           "ok": f32[:2].tolist(), "odd": f32[2:5].tolist()},
+          open(out+"unaligned.expect.json", "w"))
+
 print("fixtures written")
