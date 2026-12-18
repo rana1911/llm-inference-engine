@@ -21,7 +21,20 @@
 //     Ġ t           <- rank 0: the first (most frequent) merge
 //     Ġ a           <- rank 1
 //     ...
-// Encoding applies them in rank order; here they're loaded and indexed.
+//
+// How encode works
+// ----------------
+// 1. Pre-tokenize: split the text into pieces with GPT-2's regex
+//        's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+//    e.g. "Hello, my name" -> "Hello" "," " my" " name". Merges never cross pieces.
+// 2. BPE each piece: start from its single bytes; repeatedly find the adjacent pair
+//    with the LOWEST rank in merges.txt and merge every occurrence of it (left to
+//    right), until no adjacent pair has a rule. Each remaining symbol is a token.
+//        " name" -> Ġ n a m e -> ... -> Ġname -> [1438]
+//
+// "<|endoftext|>" inside the text is treated as ordinary text (split into '<', '|',
+// 'end', ...), as in OpenAI's original tokenizer. To put the special token into a
+// prompt, append eos_id() to the ids yourself.
 
 #include <array>
 #include <cstdint>
@@ -48,7 +61,14 @@ public:
     static BpeTokenizer from_dir(const std::string& dir);
 
     int64_t vocab_size() const { return static_cast<int64_t>(id_to_token_.size()); }
-    size_t num_merges() const { return merge_ranks_.size(); }
+    size_t num_merges() const { return merges_.size(); }
+
+    // Text -> token ids. Any bytes are accepted: invalid UTF-8 is tokenized byte by
+    // byte, so decode(encode(text)) == text always holds.
+    std::vector<int32_t> encode(std::string_view text) const;
+    // Step 1 of encode on its own: the pieces GPT-2's regex splits text into
+    // (views into `text`). Exposed so tests can check splitting separately from BPE.
+    static std::vector<std::string_view> pre_tokenize(std::string_view text);
 
     // Token ids -> text. Returns the exact bytes the tokens stand for. Normally that's
     // valid UTF-8; ids that cut a multi-byte character in half give the raw bytes.
@@ -68,15 +88,26 @@ public:
     static const std::string& byte_to_string(uint8_t byte);
 
 private:
+    // A merge rule, looked up by the ids of its two halves.
+    struct Merge {
+        int32_t rank;    // position in merges.txt (lower = applied first)
+        int32_t result;  // id of the merged token
+    };
+
     void load_vocab(const std::string& path);
     void load_merges(const std::string& path);
     void check_id(int32_t id) const;
-    static std::string merge_key(std::string_view left, std::string_view right);
+    void bpe(std::string_view piece, std::vector<int32_t>& out) const;
+    static uint64_t pair_key(int32_t left, int32_t right) {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(left)) << 32) |
+               static_cast<uint32_t>(right);
+    }
 
     std::vector<std::string> id_to_token_;  // "Ġname"   (as in vocab.json)
     std::vector<std::string> id_to_bytes_;  // " name"   (what it decodes to)
     std::unordered_map<std::string, int32_t> token_to_id_;
-    std::unordered_map<std::string, int32_t> merge_ranks_;  // "Ġ t" -> 0
+    std::unordered_map<uint64_t, Merge> merges_;  // (id "Ġ", id "t") -> {rank 0, id "Ġt"}
+    std::array<int32_t, 256> byte_ids_{};          // id of each single-byte token
 };
 
 }  // namespace engine
