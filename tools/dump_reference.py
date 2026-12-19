@@ -11,9 +11,12 @@ that the week-1 C++ ops implement:
     h0.mlp.c_fc.out                   matmul [768 -> 3072]
     h0.mlp.act.out                    GELU, tanh version (ops/activations.h)
     h0.mlp.c_proj.out                 matmul [3072 -> 768]
-    h0.out                            output of the whole first transformer block
+    h{i}.out  (i = 0 .. n_layer-1)    output of every transformer block (Day 9 tests
+                                      use these to find the first layer that disagrees)
     ln_f.in / ln_f.out                final LayerNorm
     logits                            matmul_bt with wte [50257, 768]
+    greedy_ids                        Hugging Face generate(): the next 20 tokens chosen
+                                      greedily (Day 12 generation test)
     token_ids                         the prompt's token ids (stored as F32)
 
 The batch dimension is dropped, so every activation is [T, features]. The file is
@@ -23,7 +26,8 @@ the loader from src/loader/safetensors.h.
 Usage (from the repo root, inside your venv):
 
     # Real GPT-2: downloads it from Hugging Face the first time and saves
-    # config.json + model.safetensors + reference.safetensors in models/gpt2
+    # config.json, model.safetensors, vocab.json, merges.txt and
+    # reference.safetensors in models/gpt2
     python tools/dump_reference.py
 
     # No internet / quick check: a randomly initialised GPT-2 of the same shape
@@ -76,6 +80,23 @@ def load_model(args):
     return model, tokenizer
 
 
+def copy_tokenizer_files(model, out_dir):
+    """Put GPT-2's vocab.json and merges.txt next to the weights (for the C++ tokenizer)."""
+    import shutil
+    for name in ("vocab.json", "merges.txt"):
+        if Path(model).is_dir():
+            src = Path(model) / name
+            if not src.exists():
+                print(f"warning: {src} not found; the tokenizer tests will be skipped")
+                continue
+        else:
+            from huggingface_hub import hf_hub_download
+            src = Path(hf_hub_download(model, name))
+        if src.resolve() != (out_dir / name).resolve():
+            shutil.copy(src, out_dir / name)
+        print(f"copied {name} -> {out_dir / name}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -100,8 +121,13 @@ def main():
 
     # Save the weights the C++ side will load (safetensors format, F32).
     model.save_pretrained(out_dir, safe_serialization=True)
+    if not args.random_init:
+        copy_tokenizer_files(args.model, out_dir)
 
     ids = tokenizer(args.prompt)["input_ids"] if tokenizer else FALLBACK_IDS
+    if not ids:  # e.g. a tokenizer that loaded an empty vocabulary
+        print("warning: the tokenizer returned no ids; using fixed token ids")
+        ids = FALLBACK_IDS
     input_ids = torch.tensor([ids])
 
     # Forward hooks record what goes into / comes out of each module.
@@ -128,15 +154,29 @@ def main():
         tf.ln_f.register_forward_hook(record("ln_f.in", want_input=True)),
         tf.ln_f.register_forward_hook(record("ln_f.out")),
     ]
+
+    # Output of every block. A block returns a tensor or a tuple (tensor, ...)
+    # depending on the transformers version; keep the hidden state either way.
+    def record_block(i):
+        def hook(_module, _inputs, output):
+            out = output[0] if isinstance(output, tuple) else output
+            captured[f"h{i}.out"] = out[0].detach().float().contiguous().clone()
+        return hook
+    hooks += [blk.register_forward_hook(record_block(i)) for i, blk in enumerate(tf.h)]
     with torch.no_grad():
-        result = model(input_ids, output_hidden_states=True)
-    logits = result.logits
+        logits = model(input_ids).logits
     for h in hooks:
         h.remove()
     captured["logits"] = logits[0].float().contiguous()
-    # hidden_states[0] = embeddings, hidden_states[1] = output of block 0, ...
-    captured["h0.out"] = result.hidden_states[1][0].float().contiguous().clone()
     captured["token_ids"] = torch.tensor(ids, dtype=torch.float32)
+
+    # Greedy generation with Hugging Face's own loop: always the likeliest next token.
+    # (If the model chooses <|endoftext|>, generate() stops and includes it.)
+    with torch.no_grad():
+        out = model.generate(input_ids, attention_mask=torch.ones_like(input_ids),
+                             max_new_tokens=20, do_sample=False, num_beams=1,
+                             pad_token_id=50256)
+    captured["greedy_ids"] = out[0, len(ids):].to(torch.float32).contiguous()
 
     # Sanity checks: the activation really is the tanh GELU the C++ code implements,
     # and ln_1's input is token embedding + position embedding.
@@ -149,6 +189,8 @@ def main():
                           captured["h0.ln_2.in"], atol=1e-5), "attention residual mismatch"
     assert torch.allclose(captured["h0.ln_2.in"] + captured["h0.mlp.c_proj.out"],
                           captured["h0.out"], atol=1e-5), "MLP residual mismatch"
+    last = f"h{cfg.n_layer - 1}.out"
+    assert torch.equal(captured[last], captured["ln_f.in"]), "last block output != ln_f input"
 
     T = len(ids)
     meta = {

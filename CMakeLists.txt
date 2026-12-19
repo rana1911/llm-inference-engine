@@ -27,9 +27,15 @@ add_library(engine
   src/core/mmap_file.cpp
   src/loader/safetensors.cpp
   src/model/gpt2.cpp
-  src/tokenizer/bpe.cpp)
+  src/tokenizer/bpe.cpp
+  src/generate/sampler.cpp
+  src/generate/generator.cpp)
 target_include_directories(engine PUBLIC src)
 target_link_libraries(engine PUBLIC nlohmann_json::nlohmann_json)
+
+# The command-line program: ./build/llm --prompt "Hello, my name is"
+add_executable(llm src/main.cpp)
+target_link_libraries(llm PRIVATE engine)
 
 # Tools
 add_executable(inspect_weights tools/inspect_weights.cpp)
@@ -74,3 +80,10 @@ add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE engine GTest::gtest_main)
 target_compile_definitions(test_tokenizer PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME tokenizer COMMAND test_tokenizer)
+
+# Sampler + generation loop tests (Day 12). The Hugging Face comparison needs
+# reference.safetensors with "greedy_ids" (python tools/dump_reference.py).
+add_executable(test_generate tests/test_generate.cpp)
+target_link_libraries(test_generate PRIVATE engine GTest::gtest_main)
+target_compile_definitions(test_generate PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME generate COMMAND test_generate)
