@@ -1,0 +1,166 @@
+# llm-inference-engine
+
+A GPT-2 inference engine written from scratch in C++20. It loads the original
+Hugging Face weights, tokenizes text with its own byte-level BPE tokenizer, runs
+the transformer forward pass on the CPU and generates text. It does not use any
+ML library at runtime: no PyTorch, no ONNX, no BLAS.
+
+Every part is checked against an independent reference. The logits match
+PyTorch to within 3e-4, and the tokenizer produces the same token IDs as
+Hugging Face's tokenizer on 400 test strings.
+
+Status: **v0.1, correct but slow.** It does not have a KV cache yet, so every
+new token runs the forward pass over the whole sequence again. The next stages
+make it fast: KV cache, threads, cache-friendly matmul, AVX2, int8 weights. See
+[Roadmap](#roadmap).
+
+## Example
+
+```console
+$ ./build-release/llm -p "The meaning of life is" -n 30 --greedy
+<paste the output of your own run here>
+```
+
+## What is inside
+
+| Part | Files | What it does |
+|---|---|---|
+| Memory-mapped files | `src/core/mmap_file.*` | RAII wrapper around `mmap`, so a 500 MB weight file is not copied into memory |
+| safetensors loader | `src/loader/safetensors.*` | Parses the header, checks every tensor's offsets, shape and dtype, and gives zero-copy views. Tensors that are not aligned are copied once into 64-byte-aligned memory (the original GPT-2 file has such tensors) |
+| Model config | `src/loader/config.h` | Reads `config.json` |
+| GPT-2 model | `src/model/gpt2.*` | Loads and checks all weights (F16/BF16 are converted to F32), then runs pre-LayerNorm blocks with tied output embeddings |
+| Math ops | `src/ops/*.h` | `matmul`, LayerNorm, GELU (tanh), softmax, causal self-attention |
+| BPE tokenizer | `src/tokenizer/bpe.*` | GPT-2 byte-level BPE: byte↔Unicode table, the GPT-2 pre-tokenizer regex written by hand with generated Unicode tables, and merges applied by rank |
+| Sampler | `src/generate/sampler.*` | Greedy, temperature and top-k sampling, with a seeded RNG that gives the same text on every compiler |
+| Generator | `src/generate/generator.*` | The prompt → tokens → text loop. Stops at end-of-text, at the token limit, when the context is full, or when a callback asks it to |
+| CLI | `src/main.cpp` | The `llm` program |
+
+`notes/gpt2-code-walkthrough.md` explains the GPT-2 forward pass step by step.
+
+## Build
+
+Requirements: Linux (or WSL2), CMake ≥ 3.20, and GCC or Clang with C++20
+support. CMake downloads GoogleTest and nlohmann/json by itself.
+
+```bash
+# Debug build, with AddressSanitizer + UBSan (used for the tests)
+cmake -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j
+
+# Release build (use this one for generating text; it is much faster)
+cmake -B build-release -DCMAKE_BUILD_TYPE=Release -DENGINE_SANITIZE=OFF
+cmake --build build-release -j
+```
+
+## Get the weights
+
+The weights are not in the repo. A Python script downloads GPT-2 small (124M)
+from Hugging Face and writes everything the engine and the tests need into
+`models/gpt2/`.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install torch transformers tokenizers safetensors numpy regex
+
+python tools/dump_reference.py                       # config, weights, vocab, merges, reference activations
+python tools/dump_tokenizer_reference.py models/gpt2  # expected token IDs for the tokenizer tests
+```
+
+## Run
+
+```bash
+./build-release/llm -p "Once upon a time" -n 50                # sampled (temperature 0.8, top-k 40)
+./build-release/llm -p "Once upon a time" -n 50 --greedy       # always the most likely token
+./build-release/llm -p "Once upon a time" -n 50 -s 42          # fixed seed: same text every run
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-p, --prompt` | (required) | Prompt text. `""` starts from the end-of-text token |
+| `-m, --model` | `models/gpt2` | Folder with `config.json`, `model.safetensors`, `vocab.json`, `merges.txt` |
+| `-n, --max-tokens` | 50 | Number of new tokens |
+| `-t, --temperature` | 0.8 | Higher = more random |
+| `-k, --top-k` | 40 | Sample only from the k most likely tokens (0 = all) |
+| `-s, --seed` | random | RNG seed; the seed used is printed at the end |
+| `--greedy` | off | Always pick the most likely token |
+| `--no-stop` | off | Keep going after the end-of-text token |
+
+The generated text goes to stdout, and timing and stats go to stderr, so
+`llm ... > out.txt` saves only the text. Exit code 2 means bad arguments, and
+exit code 1 means a runtime error such as a missing model.
+
+## Tests
+
+```bash
+python tests/make_safetensors_fixtures.py   # small test files in /tmp/st (rerun after a reboot)
+ctest --test-dir build --output-on-failure
+```
+
+| Test | Checks |
+|---|---|
+| `mmap` | The mapping wrapper: zero-copy views, file descriptor closed after mapping, move semantics, error cases |
+| `safetensors` | 19 hand-made files, valid and broken: bad headers, overlapping or out-of-range offsets, wrong dtypes, unaligned data |
+| `ops` | 33 tests: each op against hand-computed values and against slow reference code |
+| `gpt2` | 19 tests: config parsing, loading errors, causality and state reuse on a tiny random model, then the output of every layer and the logits at every position against PyTorch. If they differ, the test names the first layer that went wrong |
+| `tokenizer` | 28 tests: pre-tokenizer, merges, round trips, and token IDs for 400 strings against Hugging Face (the expected IDs agree between two independent tokenizers) |
+| `generate` | 23 tests: sampler statistics and edge cases, the generation loop with a fake model, and greedy output against Hugging Face `generate()` |
+
+The `gpt2`, `tokenizer` and `generate` tests are skipped if `models/gpt2` is
+missing. Set `ENGINE_GPT2_DIR` to use a different folder.
+
+The tests themselves were checked too: bugs were planted in the engine on
+purpose, one at a time, and each one had to make at least one test fail.
+
+### Check the logits yourself
+
+```bash
+./build-release/dump_logits models/gpt2 /tmp/ours.bin 15496 11 616 1438 318
+python tools/compare_logits.py models/gpt2 /tmp/ours.bin 15496 11 616 1438 318
+```
+
+This runs the same token IDs through this engine and through PyTorch, and
+prints the largest difference. On GPT-2 small the largest error is 2.9e-4, for
+logits between −130 and −32, and the top tokens are the same.
+
+### Other tools
+
+- `inspect_weights models/gpt2/model.safetensors` prints every tensor's name, shape and dtype.
+- `tools/gen_unicode_tables.py` generates `src/tokenizer/unicode_tables.h` from Python's `regex` module.
+
+## Repository layout
+
+```
+src/
+  core/        tensor, mmap wrapper
+  loader/      safetensors, config.json
+  model/       Model interface, GPT-2
+  ops/         matmul, layernorm, gelu, softmax, attention
+  runtime/     per-request buffers (RunState)
+  tokenizer/   byte-level BPE
+  generate/    sampler, generation loop
+  main.cpp     llm CLI
+tests/         GoogleTest tests + fixture script
+tools/         reference dumps, logit comparison, weight inspector
+notes/         design notes
+models/        weights (not committed)
+```
+
+## Roadmap
+
+Each optimization gets a git tag (`opt-0-naive`, `opt-1-kvcache`, ...) and a
+measured before/after number, so every speed-up can be reproduced.
+
+- [x] Weights, tokenizer, forward pass and sampling, all checked against PyTorch/Hugging Face (v0.1)
+- [ ] Baseline benchmark: tokens/s and time per token
+- [ ] KV cache, and zero heap allocations per generated token (checked by a test)
+- [ ] Multi-threaded matmul and attention
+- [ ] Cache-blocked matmul, then AVX2 kernels; hardware counters with `perf stat`
+- [ ] int8 weight quantization, with the quality loss measured
+- [ ] Before/after results table in this README
+
+## References
+
+- Karpathy, [llm.c](https://github.com/karpathy/llm.c) and the GPT-2 videos
+- Hugging Face, [safetensors format](https://github.com/huggingface/safetensors)
+- OpenAI, [GPT-2 `encoder.py`](https://github.com/openai/gpt-2/blob/master/src/encoder.py) (the original BPE)
