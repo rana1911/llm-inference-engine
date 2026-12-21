@@ -87,3 +87,23 @@ add_executable(test_generate tests/test_generate.cpp)
 target_link_libraries(test_generate PRIVATE engine GTest::gtest_main)
 target_compile_definitions(test_generate PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME generate COMMAND test_generate)
+
+# Benchmarks (Day 15). Not part of ctest: run them by hand, in a Release build only:
+#   cmake -B build-release -DCMAKE_BUILD_TYPE=Release -DENGINE_SANITIZE=OFF
+#   cmake --build build-release --target bench_ops bench_generate -j
+# Google Benchmark, downloaded at configure time (its own tests switched off).
+set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(BENCHMARK_ENABLE_GTEST_TESTS OFF CACHE BOOL "" FORCE)
+set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(benchmark
+  URL https://github.com/google/benchmark/archive/refs/tags/v1.9.1.tar.gz
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+FetchContent_MakeAvailable(benchmark)
+
+# Microbenchmarks of every op at GPT-2 shapes.
+add_executable(bench_ops bench/bench_ops.cpp)
+target_link_libraries(bench_ops PRIVATE engine benchmark::benchmark)
+
+# End to end: prefill time and tokens/s at several context lengths.
+add_executable(bench_generate bench/bench_generate.cpp)
+target_link_libraries(bench_generate PRIVATE engine)
