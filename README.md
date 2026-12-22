@@ -61,7 +61,7 @@ from Hugging Face and writes everything the engine and the tests need into
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install torch transformers tokenizers safetensors numpy regex
+pip install torch transformers "tokenizers<1.0" safetensors numpy regex
 
 python tools/dump_reference.py                       # config, weights, vocab, merges, reference activations
 python tools/dump_tokenizer_reference.py models/gpt2  # expected token IDs for the tokenizer tests
@@ -128,6 +128,15 @@ logits between −130 and −32, and the top tokens are the same.
 - `inspect_weights models/gpt2/model.safetensors` prints every tensor's name, shape and dtype.
 - `tools/gen_unicode_tables.py` generates `src/tokenizer/unicode_tables.h` from Python's `regex` module.
 
+## Benchmarks
+
+```bash
+./build-release/bench_ops                         # every op at GPT-2 shapes (Google Benchmark)
+./build-release/bench_generate -m ~/models/gpt2   # prefill and decode speed at context 32/128/512
+```
+
+Results for each optimization stage are in [`bench/results.md`](bench/results.md).
+
 ## Repository layout
 
 ```
@@ -141,6 +150,7 @@ src/
   generate/    sampler, generation loop
   main.cpp     llm CLI
 tests/         GoogleTest tests + fixture script
+bench/         benchmarks and results
 tools/         reference dumps, logit comparison, weight inspector
 notes/         design notes
 models/        weights (not committed)
@@ -152,7 +162,8 @@ Each optimization gets a git tag (`opt-0-naive`, `opt-1-kvcache`, ...) and a
 measured before/after number, so every speed-up can be reproduced.
 
 - [x] Weights, tokenizer, forward pass and sampling, all checked against PyTorch/Hugging Face (v0.1)
-- [ ] Baseline benchmark: tokens/s and time per token
+- [x] Benchmarks: per-op (Google Benchmark) and end-to-end prefill/decode speed
+- [ ] Baseline numbers recorded and tagged `opt-0-naive`
 - [ ] KV cache, and zero heap allocations per generated token (checked by a test)
 - [ ] Multi-threaded matmul and attention
 - [ ] Cache-blocked matmul, then AVX2 kernels; hardware counters with `perf stat`
