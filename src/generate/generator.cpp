@@ -57,6 +57,9 @@ GenerateResult Generator::generate_ids(std::vector<int32_t> prompt_ids, const Ge
     const int64_t longest =
         std::min<int64_t>(ctx, static_cast<int64_t>(r.tokens.size()) + config.max_new_tokens);
     RunState state = model_.make_run_state(longest);
+    // Room for every token this call can produce, so push_back below never reallocates
+    // (a reallocation would allocate a new buffer and move all ids into it, per token).
+    r.tokens.reserve(static_cast<size_t>(longest));
     std::vector<float> logits(static_cast<size_t>(model_.config().vocab_size));
     const std::optional<int32_t> eos = tok_.eos_id();
 

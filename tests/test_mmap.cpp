@@ -6,9 +6,11 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 #include <dirent.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <unistd.h>
 using namespace engine;
 static int fails=0;
@@ -84,9 +86,63 @@ int main(){
   MmapFile e("/tmp/empty.bin"); CHECK(e.empty() && e.data()==nullptr && e.bytes().empty());
   MmapFile d; CHECK(d.empty());
 
+  { std::ofstream f("/tmp/big.bin",std::ios::binary); std::vector<char> z(1<<20,'x'); for(int i=0;i<64;i++) f.write(z.data(),z.size()); f.put('E'); }
+  // 7b. Populate::Eager: every page is resident right after mapping (checked with mincore)
+  {
+    MmapFile eager("/tmp/big.bin", MmapFile::Mode::ReadOnly, MmapFile::Populate::Eager);
+    long page = sysconf(_SC_PAGESIZE);
+    size_t npages = (eager.size() + page - 1) / page;
+    std::vector<unsigned char> resident(npages);
+    CHECK(mincore((void*)eager.data(), eager.size(), resident.data()) == 0);
+    size_t in_ram = 0; for (unsigned char r : resident) in_ram += (r & 1);
+    printf("  Eager: %zu / %zu pages resident right after mmap\n", in_ram, npages);
+    CHECK(in_ram == npages);
+    CHECK((char)eager.data()[eager.size()-1] == 'E');
+  }
+
   // 7. A big file (64 MB) maps instantly and reads correctly at the end
   { std::ofstream f("/tmp/big.bin",std::ios::binary); std::vector<char> z(1<<20,'x'); for(int i=0;i<64;i++) f.write(z.data(),z.size()); f.put('E'); }
   MmapFile big("/tmp/big.bin"); CHECK(big.size()==(64u<<20)+1 && (char)big.data()[big.size()-1]=='E');
+
+  // 8. Tensor move semantics (Day 16). Every owning buffer in the engine is a Tensor, so
+  //    its moves must hand the memory over exactly once. ASan reports a leak or a double
+  //    free here if they don't.
+  {
+    // 8a. Move construction: the data pointer moves, the source becomes empty.
+    Tensor a = Tensor::zeros({2,3}); a.at(1,2)=7.f;
+    const float* p = a.data<float>();
+    Tensor b(std::move(a));
+    CHECK(b.data<float>()==p && b.owns_data() && b.at(1,2)==7.f && b.size(0)==2);
+    CHECK(a.empty() && !a.owns_data() && a.ndim()==0 && a.numel()==0);   // moved-from: empty, safe
+
+    // 8b. Move assignment frees the target's old buffer (ASan: no leak) and takes the new one.
+    Tensor c = Tensor::zeros({100});
+    c = std::move(b);
+    CHECK(c.data<float>()==p && c.at(1,2)==7.f && b.empty());
+
+    // 8c. Self-move leaves the tensor intact.
+    Tensor& r = c; c = std::move(r);
+    CHECK(c.data<float>()==p && c.at(1,2)==7.f);
+
+    // 8d. A view made before the owner moves still points at valid memory: the heap
+    //     buffer itself never moves, only the handle to it.
+    Tensor v = c.view();
+    Tensor d = std::move(c);
+    CHECK(v.data<float>()==d.data<float>() && v.at(1,2)==7.f && !v.owns_data());
+
+    // 8e. std::vector<Tensor> growing (reallocating) moves the Tensors, not their data:
+    //     a pointer taken before the growth stays valid. Gpt2 relies on this for its
+    //     F32 copies of half-precision weights (converted_).
+    std::vector<Tensor> ts;
+    ts.push_back(Tensor::zeros({4})); ts.back().at(3)=5.f;
+    const float* first = ts[0].data<float>();
+    for(int i=0;i<100;i++) ts.push_back(Tensor::zeros({4}));          // forces several reallocations
+    CHECK(ts[0].data<float>()==first && first[3]==5.f);
+
+    // 8f. Moving a view moves only the handle; it never takes ownership.
+    Tensor w = std::move(v);
+    CHECK(w.data<float>()==p && !w.owns_data() && v.empty());
+  }
 
   printf(fails? "%d FAILURES\n" : "ALL TESTS PASSED\n", fails);
   return fails;

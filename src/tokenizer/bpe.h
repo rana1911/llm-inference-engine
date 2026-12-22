@@ -1,6 +1,10 @@
 #pragma once
 // bpe.h — GPT-2's byte-level BPE tokenizer.
 //
+//   load vocab.json + merges.txt   (Day 10)
+//   decode: token ids -> text       (Day 10)
+//   encode: text -> token ids       (Day 11)
+//
 // How GPT-2's vocabulary is stored
 // --------------------------------
 // GPT-2 works on BYTES, not characters, so any text (any language, emoji, binary
@@ -38,6 +42,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -103,9 +108,19 @@ private:
                static_cast<uint32_t>(right);
     }
 
+    // Hash that accepts std::string and std::string_view alike ("transparent"). With it
+    // and std::equal_to<>, token_to_id_.find(string_view) works directly, without first
+    // building a temporary std::string (one heap allocation per lookup).
+    struct StringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
     std::vector<std::string> id_to_token_;  // "Ġname"   (as in vocab.json)
     std::vector<std::string> id_to_bytes_;  // " name"   (what it decodes to)
-    std::unordered_map<std::string, int32_t> token_to_id_;
+    std::unordered_map<std::string, int32_t, StringHash, std::equal_to<>> token_to_id_;
     std::unordered_map<uint64_t, Merge> merges_;  // (id "Ġ", id "t") -> {rank 0, id "Ġt"}
     std::array<int32_t, 256> byte_ids_{};          // id of each single-byte token
 };

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <stdexcept>
+#include <type_traits>
 
 #include "core/tensor.h"
 
@@ -50,5 +51,15 @@ private:
         return n;
     }
 };
+
+// Compile-time checks (fail the build, not a test, if someone breaks them):
+//   * RunState is move-only: it owns tens of MB of buffers (copying one by accident would be slow).
+//   * Its moves are noexcept: std::vector, when it grows, prefers moves that can't throw
+//     (Effective Modern C++, Item 14).
+static_assert(!std::is_copy_constructible_v<RunState> && !std::is_copy_assignable_v<RunState>,
+              "RunState must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<RunState> &&
+                  std::is_nothrow_move_assignable_v<RunState>,
+              "RunState moves must be noexcept");
 
 }  // namespace engine

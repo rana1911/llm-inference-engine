@@ -114,7 +114,7 @@ std::string read_file(const std::string& path) {
     if (!f) throw TokenizerError("can't open " + path);
     std::ostringstream ss;
     ss << f.rdbuf();
-    return ss.str();
+    return std::move(ss).str();  // C++20: hands over the stream's buffer instead of copying it
 }
 
 }  // namespace
@@ -191,9 +191,9 @@ void BpeTokenizer::load_vocab(const std::string& path) {
 }
 
 void BpeTokenizer::load_merges(const std::string& path) {
-    const std::string text = read_file(path);
-    std::istringstream lines(text);
+    std::istringstream lines(read_file(path));  // the file's text is moved in, not copied
     std::string line;
+    std::string joined;  // "left" + "right", reused for every line
     int64_t line_no = 0;
     while (std::getline(lines, line)) {
         ++line_no;
@@ -212,9 +212,11 @@ void BpeTokenizer::load_merges(const std::string& path) {
         // Every merge must produce a token that exists in the vocabulary; otherwise
         // encode would create ids that don't exist. Checking here catches a
         // vocab.json and merges.txt from different models.
-        const auto l = token_to_id_.find(std::string(left));
-        const auto r = token_to_id_.find(std::string(right));
-        const auto m = token_to_id_.find(std::string(left) + std::string(right));
+        // (find() takes the string_views directly: see StringHash in bpe.h.)
+        joined.assign(left).append(right);
+        const auto l = token_to_id_.find(left);
+        const auto r = token_to_id_.find(right);
+        const auto m = token_to_id_.find(joined);
         if (l == token_to_id_.end() || r == token_to_id_.end() || m == token_to_id_.end())
             throw TokenizerError(path + ":" + std::to_string(line_no) + ": merge '" + line +
                                  "' uses or produces a token that isn't in vocab.json");
@@ -245,7 +247,7 @@ const std::string& BpeTokenizer::token_string(int32_t id) const {
 }
 
 std::optional<int32_t> BpeTokenizer::token_id(std::string_view token_string) const {
-    const auto it = token_to_id_.find(std::string(token_string));
+    const auto it = token_to_id_.find(token_string);  // no temporary std::string
     if (it == token_to_id_.end()) return std::nullopt;
     return it->second;
 }

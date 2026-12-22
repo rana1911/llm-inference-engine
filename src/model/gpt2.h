@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "core/tensor.h"
@@ -94,5 +95,15 @@ private:
     const float* lm_head_ = nullptr;  // [V, C]  = wte_ when embeddings are tied (GPT-2)
     std::vector<LayerWeights> layers_;
 };
+
+// Compile-time checks (fail the build, not a test, if someone breaks them):
+//   * Gpt2 is move-only: it owns the weights and holds pointers into them.
+//   * Its moves are noexcept: std::vector, when it grows, prefers moves that can't throw
+//     (Effective Modern C++, Item 14).
+static_assert(!std::is_copy_constructible_v<Gpt2> && !std::is_copy_assignable_v<Gpt2>,
+              "Gpt2 must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<Gpt2> &&
+                  std::is_nothrow_move_assignable_v<Gpt2>,
+              "Gpt2 moves must be noexcept");
 
 }  // namespace engine

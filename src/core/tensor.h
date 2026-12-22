@@ -295,4 +295,14 @@ private:
     std::unique_ptr<std::byte[], AlignedDeleter> owned_; // non-null only if we own it
 };
 
+// Compile-time checks (fail the build, not a test, if someone breaks them):
+//   * Tensor is move-only: it owns or views memory (a copy would share or double-free it).
+//   * Its moves are noexcept: std::vector, when it grows, prefers moves that can't throw
+//     (Effective Modern C++, Item 14).
+static_assert(!std::is_copy_constructible_v<Tensor> && !std::is_copy_assignable_v<Tensor>,
+              "Tensor must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<Tensor> &&
+                  std::is_nothrow_move_assignable_v<Tensor>,
+              "Tensor moves must be noexcept");
+
 }  // namespace engine

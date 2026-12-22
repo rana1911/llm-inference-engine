@@ -15,6 +15,9 @@
 //     which is a useful guard against accidentally modifying weights.
 //     CopyOnWrite mode lets you modify pages in memory (e.g. in-place
 //     conversions) without ever changing the file on disk.
+//   * Lazy by default: pages load on first touch. Populate::Eager (Linux
+//     MAP_POPULATE) pre-faults the whole file inside the constructor instead,
+//     so the load cost is paid upfront rather than during the first inference.
 //
 // Linux/POSIX only (we build under WSL). Native Windows would need
 // CreateFileMapping/MapViewOfFile instead.
@@ -22,18 +25,22 @@
 #include <cstddef>
 #include <span>
 #include <string>
+#include <type_traits>
 
 namespace engine {
 
 class MmapFile {
 public:
     enum class Mode { ReadOnly, CopyOnWrite };
+    enum class Populate { Lazy, Eager };
 
     MmapFile() = default;  // empty: maps nothing
 
     // Maps the whole file. Throws std::system_error (with the path and the OS
-    // error message) if the file can't be opened, stat'ed or mapped.
-    explicit MmapFile(const std::string& path, Mode mode = Mode::ReadOnly);
+    // error message) if the file can't be opened, stat'ed or mapped, or is too
+    // large for this platform's address space.
+    explicit MmapFile(const std::string& path, Mode mode = Mode::ReadOnly,
+                      Populate populate = Populate::Lazy);
 
     ~MmapFile();
 
@@ -57,12 +64,19 @@ public:
 
     // ---- Hints to the OS (optional; safe to ignore failures) ------------------
 
-    // Read the file in from disk in the background now (faster first token).
+    // Ask the OS to start reading the file in the background (asynchronous;
+    // for a synchronous upfront load use Populate::Eager instead).
     void prefetch() const;
 
-    // Ask for transparent huge pages to cut TLB misses (latency experiment, Day 25).
-    // Only has an effect on CopyOnWrite/anonymous memory on most kernels;
-    // returns false if the kernel refused.
+    // BEST-EFFORT hint for transparent huge pages. On Linux, THP applies mainly
+    // to anonymous memory; for file-backed mappings it only takes effect on
+    // kernels built with CONFIG_READ_ONLY_THP_FOR_FS, for read-only,
+    // executable-style mappings. So the kernel may accept the advice (return
+    // true) and still use no huge pages. The return value only means "advice
+    // accepted", NOT "huge pages in use".
+    // For a real huge-page benefit (latency experiment, Day 25), copy the
+    // weights into an anonymous buffer and madvise(MADV_HUGEPAGE) that buffer;
+    // check AnonHugePages in /proc/self/smaps to confirm.
     bool advise_huge_pages() const;
 
 private:
@@ -73,5 +87,15 @@ private:
     std::string path_;
     Mode mode_ = Mode::ReadOnly;
 };
+
+// Compile-time checks (fail the build, not a test, if someone breaks them):
+//   * MmapFile is move-only: it owns a mapping (a copy would unmap it twice).
+//   * Its moves are noexcept: std::vector, when it grows, prefers moves that can't throw
+//     (Effective Modern C++, Item 14).
+static_assert(!std::is_copy_constructible_v<MmapFile> && !std::is_copy_assignable_v<MmapFile>,
+              "MmapFile must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<MmapFile> &&
+                  std::is_nothrow_move_assignable_v<MmapFile>,
+              "MmapFile moves must be noexcept");
 
 }  // namespace engine

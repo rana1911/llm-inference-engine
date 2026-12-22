@@ -28,6 +28,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -105,5 +106,15 @@ float f16_to_f32(uint16_t bits);
 // Return an OWNING F32 copy of `t` (F32 input is copied as-is; F16/BF16 are
 // converted). Use for models stored in 16-bit, e.g. SmolLM2.
 Tensor to_f32(const Tensor& t);
+
+// Compile-time checks (fail the build, not a test, if someone breaks them):
+//   * SafeTensors is move-only: it owns the mapped weights file.
+//   * Its moves are noexcept: std::vector, when it grows, prefers moves that can't throw
+//     (Effective Modern C++, Item 14).
+static_assert(!std::is_copy_constructible_v<SafeTensors> && !std::is_copy_assignable_v<SafeTensors>,
+              "SafeTensors must be move-only");
+static_assert(std::is_nothrow_move_constructible_v<SafeTensors> &&
+                  std::is_nothrow_move_assignable_v<SafeTensors>,
+              "SafeTensors moves must be noexcept");
 
 }  // namespace engine

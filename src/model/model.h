@@ -24,6 +24,20 @@ class Model {
 public:
     virtual ~Model() = default;
 
+protected:
+    // Rule of five for a polymorphic base (Effective Modern C++, Item 17). Declaring the
+    // virtual destructor stops the compiler from generating move operations, so without
+    // these lines a derived class's "move" would quietly call Model's COPY constructor.
+    // They are protected so only derived classes use them: code holding a Model& can't
+    // copy or move the base part alone (slicing).
+    Model() = default;
+    Model(const Model&) = default;
+    Model& operator=(const Model&) = default;
+    Model(Model&&) noexcept = default;
+    Model& operator=(Model&&) noexcept = default;
+
+public:
+
     virtual const ModelConfig& config() const = 0;
 
     // Scratch buffers for inputs of up to max_tokens tokens
