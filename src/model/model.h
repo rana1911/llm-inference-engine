@@ -10,7 +10,10 @@
 //     std::vector<float> logits(model.config().vocab_size);
 //     model.forward(tokens, state, logits);                 // next-token scores
 //
-// Week 3 (KV cache) adds a forward for one new token at a given position.
+// With the KV cache (Day 17), generation feeds the prompt once and then one token at
+// a time, each at its position:
+//     model.forward(prompt, 0, state, logits);              // prefill: positions 0..n-1
+//     model.forward({next}, n, state, logits);              // decode: position n, and so on
 
 #include <cstdint>
 #include <span>
@@ -44,16 +47,24 @@ public:
     // (0 = the model's full context length).
     virtual RunState make_run_state(int64_t max_tokens = 0) const = 0;
 
-    // Run the model on tokens[0..T), at positions 0..T-1.
+    // Run the model on tokens[0..T) at positions pos .. pos+T-1.
+    // Positions 0 .. pos-1 must already be in state's KV cache (from earlier calls on the
+    // same state); this call adds pos .. pos+T-1 to it. pos = 0 starts a new sequence.
     //   logits.size() == vocab_size      -> scores for the token AFTER the last one
     //                                       (all that generation needs)
-    //   logits.size() == T * vocab_size  -> scores after every position, row by row
+    //   logits.size() == T * vocab_size  -> scores after every new position, row by row
     //                                       (used by tests and perplexity)
     // const: the model's weights never change; all working memory is in `state`.
     // Throws std::invalid_argument for bad input (empty, too long, unknown token id,
-    // wrong logits size, a state from a different model).
-    virtual void forward(std::span<const int32_t> tokens, RunState& state,
+    // wrong logits size, a state from a different model, pos past the cached length).
+    virtual void forward(std::span<const int32_t> tokens, int64_t pos, RunState& state,
                          std::span<float> logits) const = 0;
+
+    // The whole sequence from position 0 (no earlier cache needed): forward(tokens, 0, ...).
+    void forward(std::span<const int32_t> tokens, RunState& state,
+                 std::span<float> logits) const {
+        forward(tokens, 0, state, logits);
+    }
 };
 
 }  // namespace engine

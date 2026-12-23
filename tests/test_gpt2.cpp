@@ -439,6 +439,119 @@ TEST_F(TinyGpt2, RejectsBadInput) {
     EXPECT_NO_THROW(m.forward(ok, s, logits));
 }
 
+// ---- Part 1c: the KV cache (Day 17) ---------------------------------------------------
+// The cache must not change a single bit: feeding tokens one at a time (or in any chunks)
+// at their positions must give exactly the logits of one forward over the whole sequence.
+
+namespace {
+// Logits for every position of tok, fed in chunks of the given sizes through one state.
+std::vector<float> forward_in_chunks(const Gpt2& m, const std::vector<int32_t>& tok,
+                                     const std::vector<int64_t>& chunks, int64_t V) {
+    RunState s = m.make_run_state(static_cast<int64_t>(tok.size()));
+    std::vector<float> all(tok.size() * static_cast<size_t>(V));
+    int64_t pos = 0;
+    for (int64_t n : chunks) {
+        std::span<const int32_t> part(tok.data() + pos, static_cast<size_t>(n));
+        m.forward(part, pos, s, std::span<float>(all.data() + pos * V, static_cast<size_t>(n * V)));
+        pos += n;
+        EXPECT_EQ(s.kv.length(), pos);
+    }
+    EXPECT_EQ(pos, static_cast<int64_t>(tok.size()));
+    return all;
+}
+}  // namespace
+
+TEST_F(TinyGpt2, KvCacheOneTokenAtATimeEqualsFullSequence) {
+    Gpt2 m(dir_.string());
+    const auto tok = tokens(16);  // the full context
+    RunState s = m.make_run_state();
+    std::vector<float> full(16 * d_.V);
+    m.forward(tok, s, full);
+    const auto stepwise = forward_in_chunks(m, tok, std::vector<int64_t>(16, 1), d_.V);
+    EXPECT_EQ(stepwise, full);  // bit-identical, every position
+    expect_logits_near(stepwise, reference_forward(d_, w_, tok), 1e-4);
+}
+
+TEST_F(TinyGpt2, KvCachePrefillThenDecodeAndAnyChunksEqualFullSequence) {
+    Gpt2 m(dir_.string());
+    const auto tok = tokens(16, 3);
+    RunState s = m.make_run_state();
+    std::vector<float> full(16 * d_.V);
+    m.forward(tok, s, full);
+    // Prefill 5, then 11 single tokens (what the generator does) ...
+    std::vector<int64_t> gen = {5};
+    gen.resize(12, 1);
+    EXPECT_EQ(forward_in_chunks(m, tok, gen, d_.V), full);
+    // ... and uneven chunks.
+    EXPECT_EQ(forward_in_chunks(m, tok, {3, 4, 1, 8}, d_.V), full);
+}
+
+TEST_F(TinyGpt2, KvCacheLastPositionOnlyMatchesTooWhenDecoding) {
+    // The generator asks for V logits (last position only) at every step.
+    Gpt2 m(dir_.string());
+    const auto tok = tokens(10, 5);
+    std::vector<float> full(10 * d_.V);
+    {
+        RunState s = m.make_run_state();
+        m.forward(tok, s, full);
+    }
+    RunState s = m.make_run_state(10);
+    std::vector<float> last(d_.V);
+    m.forward(std::span<const int32_t>(tok.data(), 4), 0, s, last);
+    for (int64_t v = 0; v < d_.V; ++v) EXPECT_EQ(last[v], full[3 * d_.V + v]);
+    for (int64_t t = 4; t < 10; ++t) {
+        m.forward(std::span<const int32_t>(&tok[t], 1), t, s, last);
+        for (int64_t v = 0; v < d_.V; ++v) ASSERT_EQ(last[v], full[t * d_.V + v]) << "t " << t;
+    }
+}
+
+TEST_F(TinyGpt2, KvCacheStartingAgainAtZeroForgetsTheOldSequence) {
+    // Reusing a state for a new sequence: start at position 0 and the old cache contents
+    // (longer and different) must have no effect.
+    Gpt2 m(dir_.string());
+    const auto a = tokens(12, 11), b = tokens(6, 12);
+    RunState used = m.make_run_state();
+    std::vector<float> scratch(12 * d_.V);
+    m.forward(a, used, scratch);
+    EXPECT_EQ(used.kv.length(), 12);
+
+    std::vector<float> x(d_.V), y(d_.V);
+    m.forward(std::span<const int32_t>(b.data(), 3), 0, used, x);
+    EXPECT_EQ(used.kv.length(), 3);  // positions 3.. of the old sequence are now stale
+    for (int64_t t = 3; t < 6; ++t) m.forward(std::span<const int32_t>(&b[t], 1), t, used, x);
+
+    RunState fresh = m.make_run_state();
+    m.forward(b, fresh, y);
+    EXPECT_EQ(x, y);
+}
+
+TEST_F(TinyGpt2, KvCacheRejectsBadPositions) {
+    Gpt2 m(dir_.string());
+    RunState s = m.make_run_state(8);
+    std::vector<float> logits(d_.V);
+    const std::vector<int32_t> one = {1}, three = {1, 2, 3};
+    EXPECT_THROW(m.forward(one, 1, s, logits), std::invalid_argument);   // nothing cached yet
+    EXPECT_THROW(m.forward(one, -1, s, logits), std::invalid_argument);  // negative
+    m.forward(three, 0, s, logits);
+    EXPECT_THROW(m.forward(one, 4, s, logits), std::invalid_argument);   // skips position 3
+    EXPECT_NO_THROW(m.forward(one, 3, s, logits));                       // the next position
+    EXPECT_NO_THROW(m.forward(one, 2, s, logits));                       // overwrite is fine
+    m.forward(three, 0, s, logits);
+    m.forward(three, 3, s, logits);                                      // positions 3..5
+    EXPECT_THROW(m.forward(three, 6, s, logits), std::invalid_argument); // 6..8 > state's 8
+    RunState no_cache(8, d_.C, d_.H());  // right sizes, but made without a KV cache
+    EXPECT_THROW(m.forward(three, no_cache, logits), std::invalid_argument);
+}
+
+TEST_F(TinyGpt2, KvCacheSize) {
+    Gpt2 m(dir_.string());
+    RunState s = m.make_run_state(16);
+    EXPECT_EQ(s.kv.n_layers(), d_.L);
+    EXPECT_EQ(s.kv.max_tokens(), 16);
+    EXPECT_EQ(s.kv.length(), 0);
+    EXPECT_EQ(s.kv.bytes(), static_cast<size_t>(2 * d_.L * 16 * d_.C) * sizeof(float));
+}
+
 TEST_F(TinyGpt2, LoadErrorsNameTheProblem) {
     auto error_for = [&](Weights w, json cfg = json::object()) {
         const fs::path dir2 = dir_.string() + "_broken";
@@ -598,6 +711,24 @@ TEST_F(Gpt2VsPyTorch, LogitsAtEveryPositionMatch) {
                   std::max_element(theirs, theirs + V) - theirs)
             << "position " << t;
     }
+}
+
+TEST_F(Gpt2VsPyTorch, KvCacheTokenByTokenMatchesPyTorch) {
+    // Real GPT-2 through the KV cache: the first token alone, then every later token
+    // alone at its position. Each step's logits must match PyTorch's full-sequence row.
+    const auto tok = tokens();
+    const int64_t T = static_cast<int64_t>(tok.size()), V = model_->config().vocab_size;
+    RunState s = model_->make_run_state(T);
+    std::vector<float> logits(V);
+    const Tensor& ref = ref_->get("logits");
+    double worst = 0;
+    for (int64_t t = 0; t < T; ++t) {
+        model_->forward(std::span<const int32_t>(&tok[t], 1), t, s, logits);
+        Compare c = compare(logits.data(), ref.span<float>().subspan(t * V, V));
+        EXPECT_EQ(c.bad, 0) << "position " << t << ": max error " << c.max_abs;
+        worst = std::max(worst, c.max_abs);
+    }
+    std::cout << "  token by token through the KV cache: max abs error " << worst << "\n";
 }
 
 TEST_F(Gpt2VsPyTorch, LastPositionLogitsMatch) {

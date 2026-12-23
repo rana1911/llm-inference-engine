@@ -9,10 +9,10 @@ Every part is checked against an independent reference. The logits match
 PyTorch to within 3e-4, and the tokenizer produces the same token IDs as
 Hugging Face's tokenizer on 400 test strings.
 
-Status: **v0.1, correct but slow.** It does not have a KV cache yet, so every
-new token runs the forward pass over the whole sequence again. The next stages
-make it fast: KV cache, threads, cache-friendly matmul, AVX2, int8 weights. See
-[Roadmap](#roadmap).
+Status: **KV cache done.** Generation runs the prompt once, then one token per step,
+reusing the keys and values of earlier tokens (`src/runtime/kv_cache.h`); the output
+is bit-identical to re-running the whole sequence. Next: zero allocations per token,
+then threads, cache-friendly matmul, AVX2 and int8 weights. See [Roadmap](#roadmap).
 
 ## Example
 
@@ -29,9 +29,10 @@ $ ./build-release/llm -p "The meaning of life is" -n 30 --greedy
 | safetensors loader | `src/loader/safetensors.*` | Parses the header, checks every tensor's offsets, shape and dtype, and gives zero-copy views. Tensors that are not aligned are copied once into 64-byte-aligned memory (the original GPT-2 file has such tensors) |
 | Model config | `src/loader/config.h` | Reads `config.json` |
 | GPT-2 model | `src/model/gpt2.*` | Loads and checks all weights (F16/BF16 are converted to F32), then runs pre-LayerNorm blocks with tied output embeddings |
-| Math ops | `src/ops/*.h` | `matmul`, LayerNorm, GELU (tanh), softmax, causal self-attention |
+| Math ops | `src/ops/*.h` | `matmul`, LayerNorm, GELU (tanh), softmax, causal self-attention (also over the KV cache) |
 | BPE tokenizer | `src/tokenizer/bpe.*` | GPT-2 byte-level BPE: byte↔Unicode table, the GPT-2 pre-tokenizer regex written by hand with generated Unicode tables, and merges applied by rank |
 | Sampler | `src/generate/sampler.*` | Greedy, temperature and top-k sampling, with a seeded RNG that gives the same text on every compiler |
+| KV cache | `src/runtime/kv_cache.h` | Keys and values of every layer for every position so far, allocated once (72 MiB for GPT-2 small at 1024 tokens) |
 | Generator | `src/generate/generator.*` | The prompt → tokens → text loop. Stops at end-of-text, at the token limit, when the context is full, or when a callback asks it to |
 | CLI | `src/main.cpp` | The `llm` program |
 
@@ -163,8 +164,9 @@ measured before/after number, so every speed-up can be reproduced.
 
 - [x] Weights, tokenizer, forward pass and sampling, all checked against PyTorch/Hugging Face (v0.1)
 - [x] Benchmarks: per-op (Google Benchmark) and end-to-end prefill/decode speed
-- [ ] Baseline numbers recorded and tagged `opt-0-naive`
-- [ ] KV cache, and zero heap allocations per generated token (checked by a test)
+- [x] Baseline numbers recorded and tagged `opt-0-naive`
+- [x] KV cache: prompt once, then one token per step (tested bit-identical to the full forward)
+- [ ] Zero heap allocations per generated token (checked by a test), tag `opt-1-kvcache`
 - [ ] Multi-threaded matmul and attention
 - [ ] Cache-blocked matmul, then AVX2 kernels; hardware counters with `perf stat`
 - [ ] int8 weight quantization, with the quality loss measured

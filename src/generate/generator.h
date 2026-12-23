@@ -32,6 +32,8 @@ namespace engine {
 struct GenerateConfig {
     int32_t max_new_tokens = 50;  // must be >= 0
     bool stop_at_eos = true;      // stop when the model chooses <|endoftext|>
+    bool use_kv_cache = true;     // false: re-run the whole sequence every step (the
+                                  // pre-Day-17 way; kept for benchmarks and tests)
 };
 
 enum class StopReason { MaxTokens, EndOfText, ContextFull, Callback };
@@ -42,7 +44,7 @@ struct GenerateResult {
     size_t prompt_tokens = 0;     // how many of `tokens` are the prompt
     std::string text;             // the generated text only (decoded)
     StopReason stop = StopReason::MaxTokens;
-    double prompt_ms = 0;         // time for the first forward pass (the whole prompt)
+    double prompt_ms = 0;         // time to the first new token (prefill: the whole prompt)
     double total_ms = 0;          // time for the whole generation
 
     size_t generated_tokens() const { return tokens.size() - prompt_tokens; }

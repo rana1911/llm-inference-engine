@@ -22,6 +22,9 @@
 // length, and the same numbers stay comparable after the KV cache (Day 17), where the
 // decode cost at context 512 should drop the most.
 //
+// The KV cache is on by default; --no-kv-cache measures the old way (whole sequence every
+// step) with the same binary, so both can be compared on the same build.
+//
 // The prompt is made of fixed pseudo-random token ids (same every run): the speed does
 // not depend on which tokens they are. Before measuring, one forward pass is run and
 // thrown away, so the weights are already in memory (the first pass after loading
@@ -55,6 +58,7 @@ constexpr const char* kUsage =
     "  -c, --contexts LIST    prompt lengths, comma-separated (default: 32,128,512)\n"
     "  -d, --decode N         tokens timed after the first one (default: 4)\n"
     "  -r, --runs N           runs per length; the median is reported (default: 5)\n"
+    "      --no-kv-cache      re-run the whole sequence every step (the opt-0-naive way)\n"
     "  -h, --help\n";
 
 struct Options {
@@ -62,6 +66,7 @@ struct Options {
     std::vector<int> contexts = {32, 128, 512};
     int decode = 4;
     int runs = 5;
+    bool kv_cache = true;
 };
 
 int parse_int(std::string_view s, const char* what) {
@@ -98,6 +103,8 @@ Options parse_args(int argc, char** argv) {
             opt.decode = parse_int(value(), "--decode");
         } else if (a == "-r" || a == "--runs") {
             opt.runs = parse_int(value(), "--runs");
+        } else if (a == "--no-kv-cache") {
+            opt.kv_cache = false;
         } else {
             throw std::invalid_argument("unknown option '" + std::string(a) + "'");
         }
@@ -168,11 +175,13 @@ int main(int argc, char** argv) {
         std::printf("cpu      %s (%u hardware threads; engine uses 1 thread)\n",
                     cpu_name().c_str(), std::thread::hardware_concurrency());
         std::printf("load     %.0f ms (config, weights, tokenizer)\n", load_ms);
-        std::printf("method   prompt of L tokens, then %d+1 greedy tokens; median of %d runs\n\n",
-                    opt.decode, opt.runs);
+        std::printf("method   prompt of L tokens, then %d+1 greedy tokens; median of %d runs; "
+                    "KV cache %s\n\n",
+                    opt.decode, opt.runs, opt.kv_cache ? "on" : "off (--no-kv-cache)");
 
         const engine::Generator gen(model, tok);
-        const engine::GenerateConfig gcfg{opt.decode + 1, /*stop_at_eos=*/false};
+        const engine::GenerateConfig gcfg{opt.decode + 1, /*stop_at_eos=*/false,
+                                          /*use_kv_cache=*/opt.kv_cache};
         engine::Sampler sampler(engine::SamplerConfig{/*temperature=*/0.0f, 0, 0});
 
         // Warm-up: bring the weights into memory, so run 1 is not slower than the rest.

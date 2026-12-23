@@ -1,5 +1,6 @@
 #include "model/gpt2.h"
 
+#include <algorithm>
 #include <string>
 
 #include "ops/activations.h"
@@ -126,26 +127,33 @@ RunState Gpt2::make_run_state(int64_t max_tokens) const {
         throw std::invalid_argument("Gpt2::make_run_state: max_tokens must be 1.." +
                                     std::to_string(cfg_.max_seq_len) + ", got " +
                                     std::to_string(max_tokens));
-    return RunState(max_tokens, cfg_.dim, cfg_.hidden_dim);
+    return RunState(max_tokens, cfg_.dim, cfg_.hidden_dim, cfg_.n_layers);  // + KV cache
 }
 
 // ---- Forward pass ------------------------------------------------------------------------
 
-void Gpt2::forward(std::span<const int32_t> tokens, RunState& s,
+void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
                    std::span<float> logits) const {
     const int64_t T = static_cast<int64_t>(tokens.size());
     const int64_t V = cfg_.vocab_size, C = cfg_.dim, H = cfg_.hidden_dim;
+    const int64_t end = pos + T;  // one past the last position this call fills
 
     // ---- Check the input once, up front (cheap compared to the forward pass) ----
     require_input(T > 0, "no tokens");
-    require_input(T <= cfg_.max_seq_len,
-                  std::to_string(T) + " tokens, but the model's context is " +
-                      std::to_string(cfg_.max_seq_len));
-    require_input(T <= s.max_tokens, std::to_string(T) +
-                                         " tokens, but the RunState was made for at most " +
-                                         std::to_string(s.max_tokens));
-    require_input(s.x.size(1) == C && s.hidden.size(1) == H,
+    require_input(pos >= 0, "negative position " + std::to_string(pos));
+    require_input(end <= cfg_.max_seq_len,
+                  "positions up to " + std::to_string(end) +
+                      ", but the model's context is " + std::to_string(cfg_.max_seq_len));
+    require_input(end <= s.max_tokens, "positions up to " + std::to_string(end) +
+                                           ", but the RunState was made for at most " +
+                                           std::to_string(s.max_tokens));
+    require_input(s.x.size(1) == C && s.hidden.size(1) == H &&
+                      s.kv.n_layers() == cfg_.n_layers && s.kv.dim() == C,
                   "the RunState was made for a different model");
+    require_input(pos <= s.kv.length(),
+                  "position " + std::to_string(pos) + ", but the KV cache only holds " +
+                      std::to_string(s.kv.length()) +
+                      " positions (feed the earlier tokens first, or start at 0)");
     const bool all_positions = static_cast<int64_t>(logits.size()) == T * V;
     require_input(static_cast<int64_t>(logits.size()) == V || all_positions,
                   "logits has " + std::to_string(logits.size()) + " floats, expected " +
@@ -165,10 +173,10 @@ void Gpt2::forward(std::span<const int32_t> tokens, RunState& s,
     float* hid = s.hidden.data<float>();
     const float eps = cfg_.norm_eps;
 
-    // ---- 1. Embeddings: x[t] = wte[token t] + wpe[t] ----
+    // ---- 1. Embeddings: x[t] = wte[token t] + wpe[pos + t] ----
     for (int64_t t = 0; t < T; ++t) {
         const float* te = wte_ + static_cast<int64_t>(tokens[t]) * C;
-        const float* pe = wpe_ + t * C;
+        const float* pe = wpe_ + (pos + t) * C;  // the token's position in the sequence
         float* xt = x + t * C;
         for (int64_t i = 0; i < C; ++i) xt[i] = te[i] + pe[i];
     }
@@ -180,7 +188,16 @@ void Gpt2::forward(std::span<const int32_t> tokens, RunState& s,
         // Attention half: x = x + c_proj(attention(c_attn(ln_1(x))))
         ops::layernorm(xn, x, w.ln_1_w, w.ln_1_b, T, C, eps);
         ops::matmul(qkv, xn, w.c_attn_w, w.c_attn_b, T, C, 3 * C);
-        ops::causal_self_attention(y, qkv, att, T, C, cfg_.n_heads);
+        // Save the new tokens' keys and values in the cache (rows pos .. pos+T-1), then
+        // attend over every cached position. Earlier positions come from earlier calls.
+        float* kc = s.kv.k(l);
+        float* vc = s.kv.v(l);
+        for (int64_t t = 0; t < T; ++t) {
+            const float* row = qkv + t * 3 * C;  // [ q | k | v ]
+            std::copy(row + C, row + 2 * C, kc + (pos + t) * C);
+            std::copy(row + 2 * C, row + 3 * C, vc + (pos + t) * C);
+        }
+        ops::attention_with_cache(y, qkv, kc, vc, att, T, pos, C, cfg_.n_heads);
         ops::matmul(proj, y, w.attn_proj_w, w.attn_proj_b, T, C, C);
         for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
 
@@ -202,6 +219,9 @@ void Gpt2::forward(std::span<const int32_t> tokens, RunState& s,
     const int64_t rows = T - first;
     ops::layernorm(xn + first * C, x + first * C, ln_f_w_, ln_f_b_, rows, C, eps);
     ops::matmul_bt(logits.data(), xn + first * C, lm_head_, nullptr, rows, C, V);
+
+    // Positions 0 .. end-1 are now valid in the cache (anything after them is stale).
+    s.kv.set_length(end);
 }
 
 }  // namespace engine

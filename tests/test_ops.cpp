@@ -381,6 +381,65 @@ TEST(Attention, RejectsWrongShapes) {
     EXPECT_NO_THROW(ops::causal_self_attention(out, qkv, 2));
 }
 
+// ---- attention_with_cache (Day 17) ------------------------------------------------------
+
+namespace {
+// Copy rows [from, to) of qkv's k and v parts into cache buffers of C floats per row,
+// the way Gpt2::forward fills the KV cache.
+void fill_cache(const Tensor& qkv, int64_t from, int64_t to, std::vector<float>& k,
+                std::vector<float>& v) {
+    const int64_t C = qkv.size(1) / 3;
+    for (int64_t t = from; t < to; ++t)
+        for (int64_t i = 0; i < C; ++i) {
+            k[t * C + i] = qkv.at(t, C + i);
+            v[t * C + i] = qkv.at(t, 2 * C + i);
+        }
+}
+}  // namespace
+
+TEST(AttentionWithCache, WholeSequenceAtPositionZeroIsBitIdentical) {
+    // pos = 0 and all T tokens: the same arithmetic in the same order as
+    // causal_self_attention, so the result must match exactly, not just closely.
+    const int64_t T = 9, C = 24, nh = 4;
+    Tensor qkv = Tensor::zeros({T, 3 * C}), ref = Tensor::zeros({T, C});
+    fill_random(qkv, 16);
+    ops::causal_self_attention(ref, qkv, nh);
+    std::vector<float> k(T * C), v(T * C), att(T), out(T * C);
+    fill_cache(qkv, 0, T, k, v);
+    ops::attention_with_cache(out.data(), qkv.data<float>(), k.data(), v.data(), att.data(), T,
+                              0, C, nh);
+    for (int64_t i = 0; i < T * C; ++i) EXPECT_EQ(out[i], ref.data<float>()[i]) << i;
+}
+
+TEST(AttentionWithCache, OneTokenAtATimeEqualsFullSequence) {
+    // Feed tokens one by one: token t's query sees the cached k, v of tokens 0..t.
+    const int64_t T = 7, C = 12, nh = 3;
+    Tensor qkv = Tensor::zeros({T, 3 * C}), ref = Tensor::zeros({T, C});
+    fill_random(qkv, 17);
+    ops::causal_self_attention(ref, qkv, nh);
+    std::vector<float> k(T * C), v(T * C), att(T), out(C);
+    for (int64_t t = 0; t < T; ++t) {
+        fill_cache(qkv, t, t + 1, k, v);  // only the new token's k, v are added
+        ops::attention_with_cache(out.data(), qkv.data<float>() + t * 3 * C, k.data(),
+                                  v.data(), att.data(), 1, t, C, nh);
+        for (int64_t i = 0; i < C; ++i) EXPECT_EQ(out[i], ref.at(t, i)) << "t=" << t;
+    }
+}
+
+TEST(AttentionWithCache, PrefixFromCacheThenAChunk) {
+    // 5 tokens already cached, then 4 new ones in one call (pos = 5, T = 4).
+    const int64_t T = 9, C = 24, nh = 4, P = 5;
+    Tensor qkv = Tensor::zeros({T, 3 * C}), ref = Tensor::zeros({T, C});
+    fill_random(qkv, 18);
+    ops::causal_self_attention(ref, qkv, nh);
+    std::vector<float> k(T * C), v(T * C), att(T), out((T - P) * C);
+    fill_cache(qkv, 0, T, k, v);
+    ops::attention_with_cache(out.data(), qkv.data<float>() + P * 3 * C, k.data(), v.data(),
+                              att.data(), T - P, P, C, nh);
+    for (int64_t t = P; t < T; ++t)
+        for (int64_t i = 0; i < C; ++i) EXPECT_EQ(out[(t - P) * C + i], ref.at(t, i));
+}
+
 // =====================================================================================
 // Part 2: compare with PyTorch GPT-2 (files from tools/dump_reference.py)
 // =====================================================================================

@@ -7,12 +7,14 @@
 //   3. look up every weight by name and check its shape against the config,
 //      keeping a raw pointer to each        -> forward() never searches or checks again
 //
-// forward(), every call, for tokens t = 0..T-1:
-//     x = wte[token] + wpe[t]                              embeddings      [T, C]
+// forward(tokens, pos, ...), every call, for new tokens t = 0..T-1 at positions pos+t:
+//     x = wte[token] + wpe[pos + t]                        embeddings      [T, C]
 //     for each of the n_layers blocks:
-//         x = x + c_proj( attention( c_attn( ln_1(x) ) ) )
+//         qkv = c_attn( ln_1(x) );  store k, v in the KV cache at pos .. pos+T-1
+//         x = x + c_proj( attention(q vs. cached k, v of positions 0 .. pos+t) )
 //         x = x + mlp_proj( gelu( c_fc( ln_2(x) ) ) )
 //     logits = ln_f(x) @ wte^T                             output layer    [T, V]
+// Prefill = the prompt at pos 0; then each generated token alone (T = 1) at its position.
 //
 // Weight names: the original GPT-2 file uses "h.0.ln_1.weight"; files saved by
 // transformers' save_pretrained use "transformer.h.0.ln_1.weight". Both are accepted.
@@ -54,8 +56,9 @@ public:
 
     const ModelConfig& config() const override { return cfg_; }
     RunState make_run_state(int64_t max_tokens = 0) const override;
-    void forward(std::span<const int32_t> tokens, RunState& state,
+    void forward(std::span<const int32_t> tokens, int64_t pos, RunState& state,
                  std::span<float> logits) const override;
+    using Model::forward;  // keep forward(tokens, state, logits) visible (= pos 0)
 
     // "" or "transformer." — which naming style the weights file uses.
     const std::string& weight_prefix() const { return prefix_; }

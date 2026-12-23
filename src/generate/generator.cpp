@@ -69,7 +69,17 @@ GenerateResult Generator::generate_ids(std::vector<int32_t> prompt_ids, const Ge
             r.stop = StopReason::ContextFull;
             break;
         }
-        model_.forward(r.tokens, state, logits);  // scores after the last token
+        // Scores after the last token. With the cache: the first step runs the whole
+        // prompt (prefill, positions 0..n-1); every later step runs only the newest
+        // token at its position, reusing the cached keys and values of all the others.
+        // Without it: the whole sequence again, every step.
+        if (!config.use_kv_cache || step == 0) {
+            model_.forward(r.tokens, 0, state, logits);
+        } else {
+            const int64_t pos = static_cast<int64_t>(r.tokens.size()) - 1;
+            model_.forward(std::span<const int32_t>(&r.tokens.back(), 1), pos, state,
+                           logits);
+        }
         if (step == 0)
             r.prompt_ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count();
 

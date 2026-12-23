@@ -200,7 +200,8 @@ private:
 };
 
 // A stand-in model: its scores always favour (last token + 1), so greedy generation
-// counts upward: 'a' 'b' 'c' ... It records every forward call.
+// counts upward: 'a' 'b' 'c' ... It records every forward call: the tokens it was given
+// and the position of the first one.
 class FakeModel final : public Model {
 public:
     explicit FakeModel(int64_t context) {
@@ -217,14 +218,17 @@ public:
         state_sizes.push_back(max_tokens);
         return RunState(max_tokens == 0 ? cfg_.max_seq_len : max_tokens, cfg_.dim, cfg_.hidden_dim);
     }
-    void forward(std::span<const int32_t> tokens, RunState& s, std::span<float> logits) const override {
-        EXPECT_LE(static_cast<int64_t>(tokens.size()), s.max_tokens);
+    void forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
+                 std::span<float> logits) const override {
+        EXPECT_LE(pos + static_cast<int64_t>(tokens.size()), s.max_tokens);
         EXPECT_EQ(static_cast<int64_t>(logits.size()), cfg_.vocab_size);
         calls.push_back(std::vector<int32_t>(tokens.begin(), tokens.end()));
+        positions.push_back(pos);
         for (float& v : logits) v = 0.0f;
         logits[static_cast<size_t>((tokens.back() + 1) % cfg_.vocab_size)] = 10.0f;
     }
     mutable std::vector<std::vector<int32_t>> calls;
+    mutable std::vector<int64_t> positions;
     mutable std::vector<int64_t> state_sizes;
 
 private:
@@ -251,16 +255,32 @@ TEST_F(GeneratorTest, GreedyGenerationFollowsTheModel) {
     EXPECT_EQ(r.tokens, (std::vector<int32_t>{'a', 'b', 'c', 'd', 'e', 'f'}));
 }
 
-TEST_F(GeneratorTest, EachStepRunsTheWholeSequence) {
-    // No KV cache yet: step n sees the prompt plus the n tokens generated so far.
+TEST_F(GeneratorTest, WithKvCacheThePromptRunsOnceThenOneTokenPerStep) {
+    // Step 0 = prefill: the whole prompt at position 0. Every later step gives the model
+    // only the newest token, at its position; the rest is in the KV cache.
     FakeModel m(64);
     Generator g(m, tok_);
-    g.generate("xy", {3, true}, greedy_);
+    const GenerateResult r = g.generate("xy", {3, true}, greedy_);
+    ASSERT_EQ(m.calls.size(), 3u);
+    EXPECT_EQ(m.calls[0], (std::vector<int32_t>{'x', 'y'}));
+    EXPECT_EQ(m.calls[1], (std::vector<int32_t>{'z'}));
+    EXPECT_EQ(m.calls[2], (std::vector<int32_t>{'{'}));
+    EXPECT_EQ(m.positions, (std::vector<int64_t>{0, 2, 3}));
+    EXPECT_EQ(m.state_sizes, (std::vector<int64_t>{5}));  // one RunState, sized prompt + 3
+    EXPECT_EQ(r.text, "z{|");
+}
+
+TEST_F(GeneratorTest, WithoutKvCacheEachStepRunsTheWholeSequence) {
+    // use_kv_cache = false: the pre-Day-17 behaviour, kept for benchmarks.
+    FakeModel m(64);
+    Generator g(m, tok_);
+    const GenerateResult r = g.generate("xy", {3, true, /*use_kv_cache=*/false}, greedy_);
     ASSERT_EQ(m.calls.size(), 3u);
     EXPECT_EQ(m.calls[0], (std::vector<int32_t>{'x', 'y'}));
     EXPECT_EQ(m.calls[1], (std::vector<int32_t>{'x', 'y', 'z'}));
     EXPECT_EQ(m.calls[2], (std::vector<int32_t>{'x', 'y', 'z', '{'}));
-    EXPECT_EQ(m.state_sizes, (std::vector<int64_t>{5}));  // one RunState, sized prompt + 3
+    EXPECT_EQ(m.positions, (std::vector<int64_t>{0, 0, 0}));
+    EXPECT_EQ(r.text, "z{|");  // same result either way
 }
 
 TEST_F(GeneratorTest, StopsAtEndOfTextWithoutPrintingIt) {
@@ -341,7 +361,8 @@ TEST_F(GeneratorTest, RejectsBadInput) {
         BigVocab() { c_.vocab_size = 999; c_.max_seq_len = 8; c_.dim = 4; c_.hidden_dim = 16; }
         const ModelConfig& config() const override { return c_; }
         RunState make_run_state(int64_t n) const override { return RunState(n, 4, 16); }
-        void forward(std::span<const int32_t>, RunState&, std::span<float>) const override {}
+        void forward(std::span<const int32_t>, int64_t, RunState&,
+                     std::span<float>) const override {}
     private:
         ModelConfig c_;
     } big;
@@ -410,11 +431,12 @@ std::unique_ptr<BpeTokenizer> Gpt2Generate::tok_;
 
 TEST_F(Gpt2Generate, GreedyMatchesHuggingFaceTokenForToken) {
     // The reference holds Hugging Face's first 20 greedy tokens. Greedy choice is
-    // deterministic, so the first N of them are exactly what an N-step run must give.
-    // N = 8 keeps this test reasonable in a Debug build: without a KV cache every step
-    // re-runs the whole sequence (about 4 minutes for 20 steps under the sanitizers).
-    // Day 17's KV cache makes steps cheap; then this can compare all 20.
-    constexpr int32_t kSteps = 8;
+    // deterministic, so all 20 must come out exactly. This runs with the KV cache
+    // (the generator's default): the prompt once, then one token per step, so it also
+    // checks that cached decoding gives the same choices as PyTorch's full model.
+    // (Before Day 17 every step re-ran the whole sequence and only 8 steps were
+    // affordable in a Debug build.)
+    constexpr int32_t kSteps = 20;
     std::vector<int32_t> expected = ids("greedy_ids");
     if (expected.size() > kSteps) expected.resize(kSteps);
     // Hugging Face includes <|endoftext|> if it stops there; our generator stops before

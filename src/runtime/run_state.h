@@ -14,8 +14,10 @@
 //     y       [T, C]    attention output, all heads side by side
 //     proj    [T, C]    output of a projection, before it's added to x
 //     hidden  [T, H]    MLP hidden layer (after c_fc, then GELU in place)
+//     kv      KV cache: keys and values of every layer for every position so far
+//             (see kv_cache.h); this is what carries a sequence from one call to the next
 //
-// GPT-2 small at T = 1024: about 8.7M floats = 35 MB.
+// GPT-2 small at T = 1024: about 8.7M floats = 35 MB of buffers, plus 72 MiB of KV cache.
 
 #include <cstdint>
 #include <functional>
@@ -23,11 +25,14 @@
 #include <type_traits>
 
 #include "core/tensor.h"
+#include "runtime/kv_cache.h"
 
 namespace engine {
 
 struct RunState {
-    RunState(int64_t max_tokens_, int64_t dim, int64_t hidden_dim)
+    // n_layers > 0 also allocates a KV cache for max_tokens positions. With n_layers = 0
+    // there is none (for models that don't use one, such as the fakes in the tests).
+    RunState(int64_t max_tokens_, int64_t dim, int64_t hidden_dim, int64_t n_layers = 0)
         : max_tokens(max_tokens_),
           x(Tensor::zeros({checked(max_tokens_), dim})),
           xn(Tensor::zeros({max_tokens_, dim})),
@@ -35,10 +40,13 @@ struct RunState {
           att(Tensor::zeros({max_tokens_})),
           y(Tensor::zeros({max_tokens_, dim})),
           proj(Tensor::zeros({max_tokens_, dim})),
-          hidden(Tensor::zeros({max_tokens_, hidden_dim})) {}
+          hidden(Tensor::zeros({max_tokens_, hidden_dim})),
+          kv(n_layers > 0 ? KvCache(n_layers, max_tokens_, dim) : KvCache()) {}
 
-    int64_t max_tokens;  // the most tokens one forward() call can take with this state
+    int64_t max_tokens;  // the most positions this state can hold (one call, or a whole
+                         // sequence built up call by call through the KV cache)
     Tensor x, xn, qkv, att, y, proj, hidden;
+    KvCache kv;
 
     // Optional debugging hook: if set, forward() calls it after every transformer block
     // with the block index and the residual stream x (first T rows are valid). Used by
