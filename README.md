@@ -11,8 +11,9 @@ Hugging Face's tokenizer on 400 test strings.
 
 Status: **KV cache done.** Generation runs the prompt once, then one token per step,
 reusing the keys and values of earlier tokens (`src/runtime/kv_cache.h`); the output
-is bit-identical to re-running the whole sequence. Next: zero allocations per token,
-then threads, cache-friendly matmul, AVX2 and int8 weights. See [Roadmap](#roadmap).
+is bit-identical to re-running the whole sequence, and generating a token makes no heap
+allocations (`tests/test_no_alloc.cpp`). Next: threads, cache-friendly matmul, AVX2
+and int8 weights. See [Roadmap](#roadmap).
 
 ## Example
 
@@ -102,10 +103,11 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `mmap` | The mapping wrapper: zero-copy views, file descriptor closed after mapping, move semantics, error cases |
 | `safetensors` | 19 hand-made files, valid and broken: bad headers, overlapping or out-of-range offsets, wrong dtypes, unaligned data |
-| `ops` | 33 tests: each op against hand-computed values and against slow reference code |
-| `gpt2` | 19 tests: config parsing, loading errors, causality and state reuse on a tiny random model, then the output of every layer and the logits at every position against PyTorch. If they differ, the test names the first layer that went wrong |
+| `ops` | 36 tests: each op against hand-computed values and against slow reference code |
+| `gpt2` | 26 tests: config parsing, loading errors, causality and state reuse on a tiny random model, then the output of every layer and the logits at every position against PyTorch. If they differ, the test names the first layer that went wrong |
 | `tokenizer` | 28 tests: pre-tokenizer, merges, round trips, and token IDs for 400 strings against Hugging Face (the expected IDs agree between two independent tokenizers) |
-| `generate` | 23 tests: sampler statistics and edge cases, the generation loop with a fake model, and greedy output against Hugging Face `generate()` |
+| `generate` | 24 tests: sampler statistics and edge cases, the generation loop with a fake model (with and without the KV cache), and 20 greedy tokens against Hugging Face `generate()` |
+| `no_alloc` | 8 tests: replaces the global `operator new`/`delete` with counting versions and checks that tokens 2..N of generation make zero heap allocations (greedy, top-k, full sampling, with and without the KV cache; tiny model and real GPT-2) |
 
 The `gpt2`, `tokenizer` and `generate` tests are skipped if `models/gpt2` is
 missing. Set `ENGINE_GPT2_DIR` to use a different folder.
@@ -166,7 +168,7 @@ measured before/after number, so every speed-up can be reproduced.
 - [x] Benchmarks: per-op (Google Benchmark) and end-to-end prefill/decode speed
 - [x] Baseline numbers recorded and tagged `opt-0-naive`
 - [x] KV cache: prompt once, then one token per step (tested bit-identical to the full forward)
-- [ ] Zero heap allocations per generated token (checked by a test), tag `opt-1-kvcache`
+- [x] Zero heap allocations per generated token, proven by a test that counts every `operator new` (tag `opt-1-kvcache`)
 - [ ] Multi-threaded matmul and attention
 - [ ] Cache-blocked matmul, then AVX2 kernels; hardware counters with `perf stat`
 - [ ] int8 weight quantization, with the quality loss measured

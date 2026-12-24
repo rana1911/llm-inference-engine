@@ -28,8 +28,14 @@ std::string join_path(const std::string& dir, const char* file) {
     return dir + "/" + file;
 }
 
-void require_input(bool ok, const std::string& what) {
-    if (!ok) throw std::invalid_argument("Gpt2::forward: " + what);
+// Throws std::invalid_argument("Gpt2::forward: <message>") when ok is false.
+// The message is built by a function that runs ONLY on failure: forward() runs once per
+// generated token, and building std::strings for checks that pass would allocate heap
+// memory every time (Day 18: zero allocations per token, tests/test_no_alloc.cpp).
+template <class MakeMessage>
+void require_input(bool ok, MakeMessage&& make_message) {
+    if (!ok) [[unlikely]]
+        throw std::invalid_argument("Gpt2::forward: " + std::string(make_message()));
 }
 
 }  // namespace
@@ -139,30 +145,36 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
     const int64_t end = pos + T;  // one past the last position this call fills
 
     // ---- Check the input once, up front (cheap compared to the forward pass) ----
-    require_input(T > 0, "no tokens");
-    require_input(pos >= 0, "negative position " + std::to_string(pos));
-    require_input(end <= cfg_.max_seq_len,
-                  "positions up to " + std::to_string(end) +
-                      ", but the model's context is " + std::to_string(cfg_.max_seq_len));
-    require_input(end <= s.max_tokens, "positions up to " + std::to_string(end) +
-                                           ", but the RunState was made for at most " +
-                                           std::to_string(s.max_tokens));
+    // (Each message is a lambda, so the string is only built if the check fails.)
+    require_input(T > 0, [] { return "no tokens"; });
+    require_input(pos >= 0, [&] { return "negative position " + std::to_string(pos); });
+    require_input(end <= cfg_.max_seq_len, [&] {
+        return "positions up to " + std::to_string(end) + ", but the model's context is " +
+               std::to_string(cfg_.max_seq_len);
+    });
+    require_input(end <= s.max_tokens, [&] {
+        return "positions up to " + std::to_string(end) +
+               ", but the RunState was made for at most " + std::to_string(s.max_tokens);
+    });
     require_input(s.x.size(1) == C && s.hidden.size(1) == H &&
                       s.kv.n_layers() == cfg_.n_layers && s.kv.dim() == C,
-                  "the RunState was made for a different model");
-    require_input(pos <= s.kv.length(),
-                  "position " + std::to_string(pos) + ", but the KV cache only holds " +
-                      std::to_string(s.kv.length()) +
-                      " positions (feed the earlier tokens first, or start at 0)");
+                  [] { return "the RunState was made for a different model"; });
+    require_input(pos <= s.kv.length(), [&] {
+        return "position " + std::to_string(pos) + ", but the KV cache only holds " +
+               std::to_string(s.kv.length()) +
+               " positions (feed the earlier tokens first, or start at 0)";
+    });
     const bool all_positions = static_cast<int64_t>(logits.size()) == T * V;
-    require_input(static_cast<int64_t>(logits.size()) == V || all_positions,
-                  "logits has " + std::to_string(logits.size()) + " floats, expected " +
-                      std::to_string(V) + " (last position) or " + std::to_string(T * V) +
-                      " (every position)");
+    require_input(static_cast<int64_t>(logits.size()) == V || all_positions, [&] {
+        return "logits has " + std::to_string(logits.size()) + " floats, expected " +
+               std::to_string(V) + " (last position) or " + std::to_string(T * V) +
+               " (every position)";
+    });
     for (int64_t t = 0; t < T; ++t)
-        require_input(tokens[t] >= 0 && tokens[t] < V,
-                      "token id " + std::to_string(tokens[t]) + " at position " +
-                          std::to_string(t) + " is outside 0.." + std::to_string(V - 1));
+        require_input(tokens[t] >= 0 && tokens[t] < V, [&] {
+            return "token id " + std::to_string(tokens[t]) + " at position " +
+                   std::to_string(t) + " is outside 0.." + std::to_string(V - 1);
+        });
 
     float* x = s.x.data<float>();
     float* xn = s.xn.data<float>();

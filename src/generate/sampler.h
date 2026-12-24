@@ -43,6 +43,14 @@ public:
     // Index of the highest score; the lowest index wins a tie (as torch.argmax does).
     static int32_t argmax(std::span<const float> logits);
 
+    // Preallocate the scratch space for a vocabulary of vocab_size tokens, so that
+    // sample() never allocates (the generator calls this once before its token loop).
+    // Without it, the first sample() call allocates and later calls reuse that memory.
+    void reserve(size_t vocab_size) {
+        candidates_.reserve(vocab_size);
+        weights_.reserve(vocab_size);
+    }
+
     const SamplerConfig& config() const { return cfg_; }
 
     // A uniform random number in [0, 1), from the sampler's generator (exposed for tests).
@@ -51,8 +59,10 @@ public:
 private:
     SamplerConfig cfg_;
     std::mt19937_64 rng_;
-    std::vector<std::pair<float, int32_t>> candidates_;  // (scaled logit, token id), reused
-    std::vector<double> weights_;                         // reused
+    // Scratch reused by every sample() call. clear() and resize() down never free
+    // memory, so once reserve() has run, sampling does not touch the heap.
+    std::vector<std::pair<float, int32_t>> candidates_;  // (logit, token id)
+    std::vector<double> weights_;
 };
 
 }  // namespace engine

@@ -88,6 +88,13 @@ target_link_libraries(test_generate PRIVATE engine GTest::gtest_main)
 target_compile_definitions(test_generate PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME generate COMMAND test_generate)
 
+# Day 18: zero heap allocations per generated token. This program replaces the global
+# operator new/delete with counting versions, so it must stay a separate executable.
+add_executable(test_no_alloc tests/test_no_alloc.cpp)
+target_link_libraries(test_no_alloc PRIVATE engine GTest::gtest_main)
+target_compile_definitions(test_no_alloc PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME no_alloc COMMAND test_no_alloc)
+
 # Benchmarks (Day 15). Not part of ctest: run them by hand, in a Release build only:
 #   cmake -B build-release -DCMAKE_BUILD_TYPE=Release -DENGINE_SANITIZE=OFF
 #   cmake --build build-release --target bench_ops bench_generate -j

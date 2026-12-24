@@ -50,7 +50,7 @@ int32_t Sampler::sample(std::span<const float> logits) {
     // 1. Candidates: the k best tokens, highest first. Ties are broken by token id so
     //    the result never depends on how the sort happens to order equal scores.
     candidates_.clear();
-    candidates_.reserve(V);
+    candidates_.reserve(V);  // no-op once reserve(V) has run (or after the first call)
     for (size_t i = 0; i < V; ++i) candidates_.emplace_back(logits[i], static_cast<int32_t>(i));
     auto better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
         return a.first > b.first || (a.first == b.first && a.second < b.second);

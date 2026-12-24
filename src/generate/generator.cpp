@@ -53,7 +53,10 @@ GenerateResult Generator::generate_ids(std::vector<int32_t> prompt_ids, const Ge
     r.prompt_tokens = prompt_ids.size();
     r.tokens = std::move(prompt_ids);
 
-    // Scratch buffers sized for the longest sequence this call can reach, allocated once.
+    // Everything the token loop touches is allocated here, before the loop, so that
+    // generating a token never touches the heap (tests/test_no_alloc.cpp proves it):
+    // the RunState (scratch buffers + KV cache), the token list, the logits and the
+    // sampler's scratch. Sized for the longest sequence this call can reach.
     const int64_t longest =
         std::min<int64_t>(ctx, static_cast<int64_t>(r.tokens.size()) + config.max_new_tokens);
     RunState state = model_.make_run_state(longest);
@@ -61,6 +64,7 @@ GenerateResult Generator::generate_ids(std::vector<int32_t> prompt_ids, const Ge
     // (a reallocation would allocate a new buffer and move all ids into it, per token).
     r.tokens.reserve(static_cast<size_t>(longest));
     std::vector<float> logits(static_cast<size_t>(model_.config().vocab_size));
+    sampler.reserve(logits.size());
     const std::optional<int32_t> eos = tok_.eos_id();
 
     r.stop = StopReason::MaxTokens;
