@@ -140,6 +140,35 @@ logits between −130 and −32, and the top tokens are the same.
 
 Results for each optimization stage are in [`bench/results.md`](bench/results.md).
 
+## Design notes
+
+### Zero heap allocations per generated token
+
+Generating a token makes no heap allocations (no `new`, no growing `std::vector`, no
+`std::string`). An allocation is usually fast, but sometimes the allocator takes a lock
+or asks the operating system for memory; inside the token loop that shows up as random
+latency spikes. So everything the loop touches is allocated once, before it starts:
+
+| Memory | Where | Sized for |
+|---|---|---|
+| Activation buffers (`x`, `qkv`, `att`, MLP hidden, ...) | `RunState` (`src/runtime/run_state.h`) | the longest sequence this request can reach |
+| KV cache | `RunState::kv` (`src/runtime/kv_cache.h`) | same |
+| Token list | `generator.cpp`: `tokens.reserve(longest)` | prompt + all new tokens |
+| Logits | `generator.cpp`: one `std::vector<float>` | the vocabulary |
+| Sampler scratch (top-k candidates, softmax weights) | `Sampler::reserve` | the vocabulary |
+
+Inside the loop the code only writes into that memory. The one thing that used to
+allocate was input validation in `Gpt2::forward`: each check built its error message
+with `std::to_string` and `+` before knowing whether the check failed, 14 strings per
+token. Each message is now a lambda that runs only when its check fails, so passing
+checks cost a comparison and nothing else.
+
+This is measured, not assumed: `tests/test_no_alloc.cpp` replaces the global
+`operator new`/`operator delete` with versions that count calls, generates tokens, and
+asserts that the count does not change from token 2 to token N (greedy and sampled,
+with and without the KV cache, on a tiny model and on GPT-2). It fails if any future
+change allocates inside the loop.
+
 ## Repository layout
 
 ```
