@@ -37,6 +37,7 @@
 #include "ops/matmul.h"
 #include "ops/norm.h"
 #include "ops/softmax.h"
+#include "runtime/thread_pool.h"
 
 namespace {
 
@@ -158,8 +159,21 @@ void BM_Attention(benchmark::State& state) {
     set_flops(state, 2.0 * 2.0 * pairs * static_cast<double>(kC));
 }
 
+// ---- thread pool overhead (Day 19) ---------------------------------------------------
+// The cost of one parallel_for that does no work: waking the workers and waiting for
+// them. From Day 20 the model calls parallel_for about 60 times per token, so this
+// number times 60 is the threading overhead per token.
+
+void BM_ThreadPool_EmptyParallelFor(benchmark::State& state) {
+    engine::ThreadPool pool(static_cast<int>(state.range(0)));
+    for (auto _ : state) {
+        pool.parallel_for(1024, [](int64_t b, int64_t e) { benchmark::DoNotOptimize(b + e); });
+    }
+}
+
 }  // namespace
 
+BENCHMARK(BM_ThreadPool_EmptyParallelFor)->Arg(1)->Arg(2)->Arg(4)->Arg(8)->Unit(benchmark::kMicrosecond)->UseRealTime();
 BENCHMARK(BM_Matmul_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);

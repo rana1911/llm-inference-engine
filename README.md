@@ -34,6 +34,7 @@ $ ./build-release/llm -p "The meaning of life is" -n 30 --greedy
 | BPE tokenizer | `src/tokenizer/bpe.*` | GPT-2 byte-level BPE: byte↔Unicode table, the GPT-2 pre-tokenizer regex written by hand with generated Unicode tables, and merges applied by rank |
 | Sampler | `src/generate/sampler.*` | Greedy, temperature and top-k sampling, with a seeded RNG that gives the same text on every compiler |
 | KV cache | `src/runtime/kv_cache.h` | Keys and values of every layer for every position so far, allocated once (72 MiB for GPT-2 small at 1024 tokens) |
+| Thread pool | `src/runtime/thread_pool.*` | Fixed worker threads for `parallel_for`: static split (bit-identical results), the caller does a share, no allocation per call, exceptions passed back to the caller. Used from Day 20 to parallelize matmul and attention |
 | Generator | `src/generate/generator.*` | The prompt → tokens → text loop. Stops at end-of-text, at the token limit, when the context is full, or when a callback asks it to |
 | CLI | `src/main.cpp` | The `llm` program |
 
@@ -107,7 +108,8 @@ ctest --test-dir build --output-on-failure
 | `gpt2` | 26 tests: config parsing, loading errors, causality and state reuse on a tiny random model, then the output of every layer and the logits at every position against PyTorch. If they differ, the test names the first layer that went wrong |
 | `tokenizer` | 28 tests: pre-tokenizer, merges, round trips, and token IDs for 400 strings against Hugging Face (the expected IDs agree between two independent tokenizers) |
 | `generate` | 24 tests: sampler statistics and edge cases, the generation loop with a fake model (with and without the KV cache), and 20 greedy tokens against Hugging Face `generate()` |
-| `no_alloc` | 8 tests: replaces the global `operator new`/`delete` with counting versions and checks that tokens 2..N of generation make zero heap allocations (greedy, top-k, full sampling, with and without the KV cache; tiny model and real GPT-2) |
+| `thread_pool` | 15 tests: every index exactly once, the split, truly concurrent chunks, 10,000 calls in a row, results equal to a serial loop, exceptions, nested calls, several callers at once. Also clean under ThreadSanitizer (`-DENGINE_TSAN=ON`) |
+| `no_alloc` | 9 tests: replaces the global `operator new`/`delete` with counting versions and checks that tokens 2..N of generation make zero heap allocations (greedy, top-k, full sampling, with and without the KV cache; tiny model and real GPT-2), and that `parallel_for` doesn't allocate |
 
 The `gpt2`, `tokenizer` and `generate` tests are skipped if `models/gpt2` is
 missing. Set `ENGINE_GPT2_DIR` to use a different folder.
@@ -177,7 +179,7 @@ src/
   loader/      safetensors, config.json
   model/       Model interface, GPT-2
   ops/         matmul, layernorm, gelu, softmax, attention
-  runtime/     per-request buffers (RunState)
+  runtime/     per-request buffers (RunState), KV cache, thread pool
   tokenizer/   byte-level BPE
   generate/    sampler, generation loop
   main.cpp     llm CLI

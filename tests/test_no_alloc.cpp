@@ -38,6 +38,7 @@
 #include "generate/generator.h"
 #include "generate/sampler.h"
 #include "model/gpt2.h"
+#include "runtime/thread_pool.h"
 #include "tokenizer/bpe.h"
 
 // =====================================================================================
@@ -330,6 +331,27 @@ TEST_F(TinyNoAlloc, ErrorsStillHaveFullMessages) {
         EXPECT_NE(std::string(e.what()).find("KV cache only holds"), std::string::npos)
             << e.what();
     }
+}
+
+TEST(ThreadPoolNoAlloc, ParallelForDoesNotAllocate) {
+    // From Day 20 the model calls parallel_for about 60 times per token, so the pool
+    // must not allocate either. The lambda captures several references on purpose:
+    // that is what would make a std::function allocate.
+    ThreadPool pool(4);
+    std::vector<float> out(1000), in(1000, 1.5f);
+    float scale = 2.0f, bias = 0.25f;
+    int64_t calls = 0;
+    auto work = [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) out[i] = in[i] * scale + bias;
+    };
+    pool.parallel_for(1000, work);  // warm-up
+    const uint64_t before = allocations();
+    for (int i = 0; i < 1000; ++i) {
+        pool.parallel_for(1000, work);
+        ++calls;
+    }
+    EXPECT_EQ(allocations() - before, 0u) << "over " << calls << " calls";
+    EXPECT_EQ(out[999], 3.25f);
 }
 
 // =====================================================================================

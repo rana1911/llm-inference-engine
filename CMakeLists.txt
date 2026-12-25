@@ -15,6 +15,18 @@ if(ENGINE_SANITIZE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
   add_link_options(-fsanitize=address,undefined)
 endif()
 
+# ThreadSanitizer finds data races between threads (Day 19). It can't be combined with
+# AddressSanitizer, so it is a separate, opt-in build:
+#   cmake -B build-tsan -DENGINE_SANITIZE=OFF -DENGINE_TSAN=ON
+option(ENGINE_TSAN "Build with ThreadSanitizer (use with -DENGINE_SANITIZE=OFF)" OFF)
+if(ENGINE_TSAN)
+  if(ENGINE_SANITIZE AND CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(FATAL_ERROR "ENGINE_TSAN needs -DENGINE_SANITIZE=OFF (TSan and ASan can't be combined)")
+  endif()
+  add_compile_options(-fsanitize=thread -g -O1)
+  add_link_options(-fsanitize=thread)
+endif()
+
 # nlohmann/json (header-only), downloaded at configure time.
 include(FetchContent)
 FetchContent_Declare(json
@@ -29,9 +41,11 @@ add_library(engine
   src/model/gpt2.cpp
   src/tokenizer/bpe.cpp
   src/generate/sampler.cpp
-  src/generate/generator.cpp)
+  src/generate/generator.cpp
+  src/runtime/thread_pool.cpp)
 target_include_directories(engine PUBLIC src)
-target_link_libraries(engine PUBLIC nlohmann_json::nlohmann_json)
+find_package(Threads REQUIRED)  # std::thread (the thread pool)
+target_link_libraries(engine PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
 
 # The command-line program: ./build/llm --prompt "Hello, my name is"
 add_executable(llm src/main.cpp)
@@ -87,6 +101,13 @@ add_executable(test_generate tests/test_generate.cpp)
 target_link_libraries(test_generate PRIVATE engine GTest::gtest_main)
 target_compile_definitions(test_generate PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME generate COMMAND test_generate)
+
+# Thread pool (Day 19): split, concurrency, exceptions, nesting, many calls.
+add_executable(test_thread_pool tests/test_thread_pool.cpp)
+target_link_libraries(test_thread_pool PRIVATE engine GTest::gtest_main)
+add_test(NAME thread_pool COMMAND test_thread_pool)
+# A threading bug often shows up as a hang, not a failure: give up after 2 minutes.
+set_tests_properties(thread_pool PROPERTIES TIMEOUT 120)
 
 # Day 18: zero heap allocations per generated token. This program replaces the global
 # operator new/delete with counting versions, so it must stay a separate executable.
