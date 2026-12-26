@@ -192,21 +192,6 @@ notes/         design notes
 models/        weights (not committed)
 ```
 
-## Roadmap
-
-Each optimization gets a git tag (`opt-0-naive`, `opt-1-kvcache`, ...) and a
-measured before/after number, so every speed-up can be reproduced.
-
-- [x] Weights, tokenizer, forward pass and sampling, all checked against PyTorch/Hugging Face (v0.1)
-- [x] Benchmarks: per-op (Google Benchmark) and end-to-end prefill/decode speed
-- [x] Baseline numbers recorded and tagged `opt-0-naive`
-- [x] KV cache: prompt once, then one token per step (tested bit-identical to the full forward)
-- [x] Zero heap allocations per generated token, proven by a test that counts every `operator new` (tag `opt-1-kvcache`)
-- [x] Multi-threaded matmul and attention (`bench_generate -j 1,2,4,8` measures the scaling), tag `opt-2-threads`
-- [ ] Cache-blocked matmul, then AVX2 kernels; hardware counters with `perf stat`
-- [ ] int8 weight quantization, with the quality loss measured
-- [ ] Before/after results table in this README
-
 ## References
 
 - Karpathy, [llm.c](https://github.com/karpathy/llm.c) and the GPT-2 videos
