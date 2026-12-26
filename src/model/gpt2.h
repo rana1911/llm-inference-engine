@@ -33,6 +33,7 @@
 #include "loader/safetensors.h"
 #include "model/model.h"
 #include "runtime/run_state.h"
+#include "runtime/thread_pool.h"
 
 namespace engine {
 
@@ -59,6 +60,11 @@ public:
     void forward(std::span<const int32_t> tokens, int64_t pos, RunState& state,
                  std::span<float> logits) const override;
     using Model::forward;  // keep forward(tokens, state, logits) visible (= pos 0)
+
+    // Run matmuls and attention heads on this pool's threads (Day 20); nullptr = one
+    // thread. The pool must outlive every forward() call. Results are bit-identical
+    // for any number of threads.
+    void set_thread_pool(ThreadPool* pool) { pool_ = pool; }
 
     // "" or "transformer." — which naming style the weights file uses.
     const std::string& weight_prefix() const { return prefix_; }
@@ -96,6 +102,7 @@ private:
     const float* ln_f_w_ = nullptr;   // [C]
     const float* ln_f_b_ = nullptr;   // [C]
     const float* lm_head_ = nullptr;  // [V, C]  = wte_ when embeddings are tied (GPT-2)
+    ThreadPool* pool_ = nullptr;      // not owned
     std::vector<LayerWeights> layers_;
 };
 

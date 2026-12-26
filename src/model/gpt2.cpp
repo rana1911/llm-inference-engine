@@ -201,7 +201,7 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
 
         // Attention half: x = x + c_proj(attention(c_attn(ln_1(x))))
         ops::layernorm(xn, x, w.ln_1_w, w.ln_1_b, T, C, eps);
-        ops::matmul(qkv, xn, w.c_attn_w, w.c_attn_b, T, C, 3 * C);
+        ops::matmul(qkv, xn, w.c_attn_w, w.c_attn_b, T, C, 3 * C, pool_);
         // Save the new tokens' keys and values in the cache (rows pos .. pos+T-1), then
         // attend over every cached position. Earlier positions come from earlier calls.
         float* kc = s.kv.k(l);
@@ -211,15 +211,15 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
             std::copy(row + C, row + 2 * C, kc + (pos + t) * C);
             std::copy(row + 2 * C, row + 3 * C, vc + (pos + t) * C);
         }
-        ops::attention_with_cache(y, qkv, kc, vc, att, T, pos, C, cfg_.n_heads);
-        ops::matmul(proj, y, w.attn_proj_w, w.attn_proj_b, T, C, C);
+        ops::attention_with_cache(y, qkv, kc, vc, att, T, pos, C, cfg_.n_heads, pool_);
+        ops::matmul(proj, y, w.attn_proj_w, w.attn_proj_b, T, C, C, pool_);
         for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
 
         // MLP half: x = x + mlp_proj(gelu(c_fc(ln_2(x))))
         ops::layernorm(xn, x, w.ln_2_w, w.ln_2_b, T, C, eps);
-        ops::matmul(hid, xn, w.c_fc_w, w.c_fc_b, T, C, H);
+        ops::matmul(hid, xn, w.c_fc_w, w.c_fc_b, T, C, H, pool_);
         ops::gelu_tanh(hid, hid, T * H);
-        ops::matmul(proj, hid, w.mlp_proj_w, w.mlp_proj_b, T, H, C);
+        ops::matmul(proj, hid, w.mlp_proj_w, w.mlp_proj_b, T, H, C, pool_);
         for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
 
         if (s.after_layer) s.after_layer(l, x, T);
@@ -232,7 +232,7 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
     const int64_t first = all_positions ? 0 : T - 1;
     const int64_t rows = T - first;
     ops::layernorm(xn + first * C, x + first * C, ln_f_w_, ln_f_b_, rows, C, eps);
-    ops::matmul_bt(logits.data(), xn + first * C, lm_head_, nullptr, rows, C, V);
+    ops::matmul_bt(logits.data(), xn + first * C, lm_head_, nullptr, rows, C, V, pool_);
 
     // Positions 0 .. end-1 are now valid in the cache (anything after them is stale).
     s.kv.set_length(end);

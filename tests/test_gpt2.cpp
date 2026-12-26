@@ -30,6 +30,7 @@
 #include "loader/config.h"
 #include "loader/safetensors.h"
 #include "model/gpt2.h"
+#include "runtime/thread_pool.h"
 
 using namespace engine;
 using json = nlohmann::json;
@@ -550,6 +551,28 @@ TEST_F(TinyGpt2, KvCacheSize) {
     EXPECT_EQ(s.kv.max_tokens(), 16);
     EXPECT_EQ(s.kv.length(), 0);
     EXPECT_EQ(s.kv.bytes(), static_cast<size_t>(2 * d_.L * 16 * d_.C) * sizeof(float));
+}
+
+// ---- Part 1d: threads (Day 20) ------------------------------------------------------------
+// Matmuls and attention heads split across a thread pool must give exactly the same
+// logits as one thread, for prefill and for decoding through the KV cache.
+
+TEST_F(TinyGpt2, ThreadsGiveBitIdenticalLogits) {
+    Gpt2 m(dir_.string());
+    const auto tok = tokens(16, 7);
+    std::vector<float> ref(16 * d_.V);
+    {
+        RunState s = m.make_run_state();
+        m.forward(tok, s, ref);
+    }
+    for (int threads : {2, 3, 4, 8}) {
+        ThreadPool pool(threads);
+        m.set_thread_pool(&pool);
+        std::vector<int64_t> chunks = {5};  // prefill 5, then 11 single tokens
+        chunks.resize(12, 1);
+        EXPECT_EQ(forward_in_chunks(m, tok, chunks, d_.V), ref) << threads << " threads";
+        m.set_thread_pool(nullptr);
+    }
 }
 
 TEST_F(TinyGpt2, LoadErrorsNameTheProblem) {

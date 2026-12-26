@@ -290,6 +290,16 @@ TEST_F(TinyNoAlloc, SampledFullVocabularyWithKvCache) {
         counts_per_token(*model_, *tok_, prompt_, 40, {1.0f, 0, 5}, true));
 }
 
+TEST_F(TinyNoAlloc, GreedyWithKvCacheAndFourThreads) {
+    // Day 20: the matmuls and attention heads run on a thread pool, which must not
+    // allocate either.
+    ThreadPool pool(4);
+    model_->set_thread_pool(&pool);
+    expect_no_allocations_after_first_token(
+        counts_per_token(*model_, *tok_, prompt_, 40, {0.0f, 0, 0}, true));
+    model_->set_thread_pool(nullptr);
+}
+
 TEST_F(TinyNoAlloc, WithoutKvCacheToo) {
     // The uncached path (whole sequence every step) must not allocate either.
     expect_no_allocations_after_first_token(
