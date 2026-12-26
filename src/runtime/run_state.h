@@ -10,7 +10,7 @@
 //     x       [T, C]    residual stream: the running hidden state of every token
 //     xn      [T, C]    LayerNorm output (input to attention / MLP / logits)
 //     qkv     [T, 3C]   queries, keys, values of all heads
-//     att     [T]       attention scores of one (token, head) pair
+//     att     [heads,T] attention scores, one row per head (heads run in parallel)
 //     y       [T, C]    attention output, all heads side by side
 //     proj    [T, C]    output of a projection, before it's added to x
 //     hidden  [T, H]    MLP hidden layer (after c_fc, then GELU in place)
@@ -32,12 +32,14 @@ namespace engine {
 struct RunState {
     // n_layers > 0 also allocates a KV cache for max_tokens positions. With n_layers = 0
     // there is none (for models that don't use one, such as the fakes in the tests).
-    RunState(int64_t max_tokens_, int64_t dim, int64_t hidden_dim, int64_t n_layers = 0)
+    // n_heads: one row of attention scratch per head, so heads can run in parallel.
+    RunState(int64_t max_tokens_, int64_t dim, int64_t hidden_dim, int64_t n_layers = 0,
+             int64_t n_heads = 1)
         : max_tokens(max_tokens_),
           x(Tensor::zeros({checked(max_tokens_), dim})),
           xn(Tensor::zeros({max_tokens_, dim})),
           qkv(Tensor::zeros({max_tokens_, 3 * dim})),
-          att(Tensor::zeros({max_tokens_})),
+          att(Tensor::zeros({n_heads, max_tokens_})),
           y(Tensor::zeros({max_tokens_, dim})),
           proj(Tensor::zeros({max_tokens_, dim})),
           hidden(Tensor::zeros({max_tokens_, hidden_dim})),

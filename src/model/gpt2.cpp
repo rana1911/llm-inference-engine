@@ -133,7 +133,8 @@ RunState Gpt2::make_run_state(int64_t max_tokens) const {
         throw std::invalid_argument("Gpt2::make_run_state: max_tokens must be 1.." +
                                     std::to_string(cfg_.max_seq_len) + ", got " +
                                     std::to_string(max_tokens));
-    return RunState(max_tokens, cfg_.dim, cfg_.hidden_dim, cfg_.n_layers);  // + KV cache
+    return RunState(max_tokens, cfg_.dim, cfg_.hidden_dim, cfg_.n_layers,  // + KV cache
+                    cfg_.n_heads);  // + one attention scratch row per head
 }
 
 // ---- Forward pass ------------------------------------------------------------------------
@@ -157,7 +158,8 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
                ", but the RunState was made for at most " + std::to_string(s.max_tokens);
     });
     require_input(s.x.size(1) == C && s.hidden.size(1) == H &&
-                      s.kv.n_layers() == cfg_.n_layers && s.kv.dim() == C,
+                      s.kv.n_layers() == cfg_.n_layers && s.kv.dim() == C &&
+                      s.att.size(0) == cfg_.n_heads,
                   [] { return "the RunState was made for a different model"; });
     require_input(pos <= s.kv.length(), [&] {
         return "position " + std::to_string(pos) + ", but the KV cache only holds " +

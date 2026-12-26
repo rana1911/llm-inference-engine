@@ -86,37 +86,49 @@ inline void causal_self_attention(float* out, const float* qkv, float* att, int6
 // Decoding one token (T = 1) costs one score per cached position per head: the work
 // grows with the length of the sequence, not with its square.
 //
-// att is scratch for at least pos + T floats. out must not overlap qkv, the cache or att.
+// With a pool, the heads are split across its threads (Day 20): heads are independent,
+// each writes its own columns of out, and each gets its own row of scratch, so the
+// result is bit-identical to the single-threaded one.
+//
+// att is scratch for at least n_head * (pos + T) floats (head h uses the h-th block of
+// pos + T). out must not overlap qkv, the cache or att.
 inline void attention_with_cache(float* out, const float* qkv, const float* k_cache,
-                                 const float* v_cache, float* att, int64_t T, int64_t pos,
-                                 int64_t C, int64_t n_head) {
+                                 const float* v_cache, float* att_all, int64_t T,
+                                 int64_t pos, int64_t C, int64_t n_head,
+                                 ThreadPool* pool = nullptr) {
     const int64_t hs = C / n_head;
     const int64_t C3 = 3 * C;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hs));
 
-    for (int64_t h = 0; h < n_head; ++h) {
-        for (int64_t t = 0; t < T; ++t) {
-            const int64_t last = pos + t;            // this token attends to 0 .. last
-            const float* q = qkv + t * C3 + h * hs;  // its query: still in qkv
+    auto heads = [&](int64_t h_begin, int64_t h_end) {
+        for (int64_t h = h_begin; h < h_end; ++h) {
+            float* att = att_all + h * (pos + T);  // this head's scratch
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t last = pos + t;            // this token attends to 0 .. last
+                const float* q = qkv + t * C3 + h * hs;  // its query: still in qkv
 
-            for (int64_t s = 0; s <= last; ++s) {
-                const float* k = k_cache + s * C + h * hs;
-                float dot = 0.0f;
-                for (int64_t d = 0; d < hs; ++d) dot += q[d] * k[d];
-                att[s] = dot * scale;
-            }
+                for (int64_t s = 0; s <= last; ++s) {
+                    const float* k = k_cache + s * C + h * hs;
+                    float dot = 0.0f;
+                    for (int64_t d = 0; d < hs; ++d) dot += q[d] * k[d];
+                    att[s] = dot * scale;
+                }
 
-            softmax(att, last + 1);
+                softmax(att, last + 1);
 
-            float* o = out + t * C + h * hs;
-            for (int64_t d = 0; d < hs; ++d) o[d] = 0.0f;
-            for (int64_t s = 0; s <= last; ++s) {
-                const float* v = v_cache + s * C + h * hs;
-                const float w = att[s];
-                for (int64_t d = 0; d < hs; ++d) o[d] += w * v[d];
+                float* o = out + t * C + h * hs;
+                for (int64_t d = 0; d < hs; ++d) o[d] = 0.0f;
+                for (int64_t s = 0; s <= last; ++s) {
+                    const float* v = v_cache + s * C + h * hs;
+                    const float w = att[s];
+                    for (int64_t d = 0; d < hs; ++d) o[d] += w * v[d];
+                }
             }
         }
-    }
+    };
+
+    if (pool) pool->parallel_for(n_head, heads);
+    else heads(0, n_head);
 }
 
 // Tensor wrapper: checks shapes, allocates the score scratch, calls the kernel.

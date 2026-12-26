@@ -23,6 +23,7 @@
 #include <string>
 
 #include "core/tensor.h"
+#include "runtime/thread_pool.h"
 
 namespace engine::ops {
 
@@ -30,13 +31,14 @@ namespace engine::ops {
 
 // out[T, OC] = x[T, C] @ w[C, OC] + bias[OC]. bias may be nullptr.
 // out must not overlap x or w.
-inline void matmul(float* out, const float* x, const float* w, const float* bias,
-                   int64_t T, int64_t C, int64_t OC) {
+// Output columns [o_begin, o_end) only: one thread's share (Day 20).
+inline void matmul_cols(float* out, const float* x, const float* w, const float* bias,
+                        int64_t T, int64_t C, int64_t OC, int64_t o_begin, int64_t o_end) {
     for (int64_t t = 0; t < T; ++t) {
         float* out_row = out + t * OC;
         const float* x_row = x + t * C;
 
-        for (int64_t o = 0; o < OC; ++o) out_row[o] = bias ? bias[o] : 0.0f;
+        for (int64_t o = o_begin; o < o_end; ++o) out_row[o] = bias ? bias[o] : 0.0f;
 
         // Loop order t -> i -> o: for each input feature i, add x[t,i] * (row i of W)
         // to the output row. Row i of W is contiguous because W is [C, OC], so the
@@ -45,18 +47,31 @@ inline void matmul(float* out, const float* x, const float* w, const float* bias
         for (int64_t i = 0; i < C; ++i) {
             const float xv = x_row[i];
             const float* w_row = w + i * OC;
-            for (int64_t o = 0; o < OC; ++o) out_row[o] += xv * w_row[o];
+            for (int64_t o = o_begin; o < o_end; ++o) out_row[o] += xv * w_row[o];
         }
     }
 }
 
+// With a pool, the output columns are split across its threads. Splitting columns (not
+// rows) works for decoding too, where T = 1. Every output element is still computed by
+// one thread with the same arithmetic in the same order, so the result is bit-identical
+// to the single-threaded one.
+inline void matmul(float* out, const float* x, const float* w, const float* bias,
+                   int64_t T, int64_t C, int64_t OC, ThreadPool* pool = nullptr) {
+    if (!pool) return matmul_cols(out, x, w, bias, T, C, OC, 0, OC);
+    pool->parallel_for(OC, [&](int64_t b, int64_t e) {
+        matmul_cols(out, x, w, bias, T, C, OC, b, e);
+    });
+}
+
 // out[T, N] = x[T, C] @ w[N, C]^T + bias[N]. bias may be nullptr.
 // out must not overlap x or w.
-inline void matmul_bt(float* out, const float* x, const float* w, const float* bias,
-                      int64_t T, int64_t C, int64_t N) {
+// Outputs [n_begin, n_end) only: one thread's share (Day 20).
+inline void matmul_bt_cols(float* out, const float* x, const float* w, const float* bias,
+                           int64_t T, int64_t C, int64_t N, int64_t n_begin, int64_t n_end) {
     for (int64_t t = 0; t < T; ++t) {
         const float* x_row = x + t * C;
-        for (int64_t n = 0; n < N; ++n) {
+        for (int64_t n = n_begin; n < n_end; ++n) {
             // Row n of W is contiguous here, so each output is a plain dot product.
             const float* w_row = w + n * C;
             float sum = bias ? bias[n] : 0.0f;
@@ -64,6 +79,15 @@ inline void matmul_bt(float* out, const float* x, const float* w, const float* b
             out[t * N + n] = sum;
         }
     }
+}
+
+// With a pool, the N outputs (the vocabulary, for the logits) are split across threads.
+inline void matmul_bt(float* out, const float* x, const float* w, const float* bias,
+                      int64_t T, int64_t C, int64_t N, ThreadPool* pool = nullptr) {
+    if (!pool) return matmul_bt_cols(out, x, w, bias, T, C, N, 0, N);
+    pool->parallel_for(N, [&](int64_t b, int64_t e) {
+        matmul_bt_cols(out, x, w, bias, T, C, N, b, e);
+    });
 }
 
 // ---- Tensor wrappers (check shapes once, then call the kernel) -------------------

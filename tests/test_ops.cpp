@@ -18,6 +18,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "core/tensor.h"
@@ -27,6 +28,7 @@
 #include "ops/matmul.h"
 #include "ops/norm.h"
 #include "ops/softmax.h"
+#include "runtime/thread_pool.h"
 
 using namespace engine;
 
@@ -404,7 +406,7 @@ TEST(AttentionWithCache, WholeSequenceAtPositionZeroIsBitIdentical) {
     Tensor qkv = Tensor::zeros({T, 3 * C}), ref = Tensor::zeros({T, C});
     fill_random(qkv, 16);
     ops::causal_self_attention(ref, qkv, nh);
-    std::vector<float> k(T * C), v(T * C), att(T), out(T * C);
+    std::vector<float> k(T * C), v(T * C), att(nh * T), out(T * C);
     fill_cache(qkv, 0, T, k, v);
     ops::attention_with_cache(out.data(), qkv.data<float>(), k.data(), v.data(), att.data(), T,
                               0, C, nh);
@@ -417,7 +419,7 @@ TEST(AttentionWithCache, OneTokenAtATimeEqualsFullSequence) {
     Tensor qkv = Tensor::zeros({T, 3 * C}), ref = Tensor::zeros({T, C});
     fill_random(qkv, 17);
     ops::causal_self_attention(ref, qkv, nh);
-    std::vector<float> k(T * C), v(T * C), att(T), out(C);
+    std::vector<float> k(T * C), v(T * C), att(nh * T), out(C);
     for (int64_t t = 0; t < T; ++t) {
         fill_cache(qkv, t, t + 1, k, v);  // only the new token's k, v are added
         ops::attention_with_cache(out.data(), qkv.data<float>() + t * 3 * C, k.data(),
@@ -432,12 +434,60 @@ TEST(AttentionWithCache, PrefixFromCacheThenAChunk) {
     Tensor qkv = Tensor::zeros({T, 3 * C}), ref = Tensor::zeros({T, C});
     fill_random(qkv, 18);
     ops::causal_self_attention(ref, qkv, nh);
-    std::vector<float> k(T * C), v(T * C), att(T), out((T - P) * C);
+    std::vector<float> k(T * C), v(T * C), att(nh * T), out((T - P) * C);
     fill_cache(qkv, 0, T, k, v);
     ops::attention_with_cache(out.data(), qkv.data<float>() + P * 3 * C, k.data(), v.data(),
                               att.data(), T - P, P, C, nh);
     for (int64_t t = P; t < T; ++t)
         for (int64_t i = 0; i < C; ++i) EXPECT_EQ(out[(t - P) * C + i], ref.at(t, i));
+}
+
+// ---- Multi-threaded (Day 20) -------------------------------------------------------------
+// With a thread pool, each output is still computed by one thread with the same
+// arithmetic, so the results must be bit-identical to one thread, for any thread count.
+
+TEST(Threaded, MatmulAndMatmulBtEqualSingleThreaded) {
+    for (const auto& [T, C, OC] : {std::tuple<int64_t, int64_t, int64_t>{1, 24, 72},
+                                   {5, 24, 96}, {3, 64, 7}}) {
+        Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), wt = Tensor::zeros({OC, C}),
+               b = Tensor::zeros({OC});
+        fill_random(x, 20);
+        fill_random(w, 21);
+        fill_random(wt, 22);
+        fill_random(b, 23);
+        std::vector<float> ref(T * OC), ref_bt(T * OC);
+        ops::matmul(ref.data(), x.data<float>(), w.data<float>(), b.data<float>(), T, C, OC);
+        ops::matmul_bt(ref_bt.data(), x.data<float>(), wt.data<float>(), b.data<float>(), T, C,
+                       OC);
+        for (int threads : {2, 3, 8}) {
+            ThreadPool pool(threads);
+            std::vector<float> out(T * OC, -1.0f), out_bt(T * OC, -1.0f);
+            ops::matmul(out.data(), x.data<float>(), w.data<float>(), b.data<float>(), T, C, OC,
+                        &pool);
+            ops::matmul_bt(out_bt.data(), x.data<float>(), wt.data<float>(), b.data<float>(), T,
+                           C, OC, &pool);
+            EXPECT_EQ(out, ref) << threads << " threads, T " << T << " OC " << OC;
+            EXPECT_EQ(out_bt, ref_bt) << threads << " threads, T " << T << " OC " << OC;
+        }
+    }
+}
+
+TEST(Threaded, AttentionHeadsEqualSingleThreaded) {
+    const int64_t T = 4, P = 5, C = 24, nh = 4;  // 4 new tokens after 5 cached ones
+    Tensor qkv = Tensor::zeros({P + T, 3 * C});
+    fill_random(qkv, 24);
+    std::vector<float> k((P + T) * C), v((P + T) * C);
+    fill_cache(qkv, 0, P + T, k, v);
+    std::vector<float> att(nh * (P + T)), ref(T * C);
+    const float* q = qkv.data<float>() + P * 3 * C;
+    ops::attention_with_cache(ref.data(), q, k.data(), v.data(), att.data(), T, P, C, nh);
+    for (int threads : {2, 3, 8}) {
+        ThreadPool pool(threads);
+        std::vector<float> out(T * C, -1.0f);
+        ops::attention_with_cache(out.data(), q, k.data(), v.data(), att.data(), T, P, C, nh,
+                                  &pool);
+        EXPECT_EQ(out, ref) << threads << " threads";
+    }
 }
 
 // =====================================================================================
