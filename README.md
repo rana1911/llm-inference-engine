@@ -9,11 +9,12 @@ Every part is checked against an independent reference. The logits match
 PyTorch to within 3e-4, and the tokenizer produces the same token IDs as
 Hugging Face's tokenizer on 400 test strings.
 
-Status: **KV cache done.** Generation runs the prompt once, then one token per step,
-reusing the keys and values of earlier tokens (`src/runtime/kv_cache.h`); the output
-is bit-identical to re-running the whole sequence, and generating a token makes no heap
-allocations (`tests/test_no_alloc.cpp`). Next: threads, cache-friendly matmul, AVX2
-and int8 weights. See [Roadmap](#roadmap).
+Status: **KV cache and threads done.** Generation runs the prompt once, then one token
+per step, reusing the keys and values of earlier tokens (`src/runtime/kv_cache.h`). The
+matmuls and attention heads are split across a thread pool (`-j N`), with output
+bit-identical for any thread count, and generating a token makes no heap allocations
+(`tests/test_no_alloc.cpp`). Next: cache-friendly matmul, AVX2 and int8 weights. See
+[Roadmap](#roadmap).
 
 ## Example
 
@@ -34,7 +35,7 @@ $ ./build-release/llm -p "The meaning of life is" -n 30 --greedy
 | BPE tokenizer | `src/tokenizer/bpe.*` | GPT-2 byte-level BPE: byte↔Unicode table, the GPT-2 pre-tokenizer regex written by hand with generated Unicode tables, and merges applied by rank |
 | Sampler | `src/generate/sampler.*` | Greedy, temperature and top-k sampling, with a seeded RNG that gives the same text on every compiler |
 | KV cache | `src/runtime/kv_cache.h` | Keys and values of every layer for every position so far, allocated once (72 MiB for GPT-2 small at 1024 tokens) |
-| Thread pool | `src/runtime/thread_pool.*` | Fixed worker threads for `parallel_for`: static split (bit-identical results), the caller does a share, no allocation per call, exceptions passed back to the caller. Used from Day 20 to parallelize matmul and attention |
+| Thread pool | `src/runtime/thread_pool.*` | Fixed worker threads for `parallel_for`: static split (bit-identical results), the caller does a share, no allocation per call, exceptions passed back to the caller. Splits matmul output columns and attention heads across cores (`Gpt2::set_thread_pool`) |
 | Generator | `src/generate/generator.*` | The prompt → tokens → text loop. Stops at end-of-text, at the token limit, when the context is full, or when a callback asks it to |
 | CLI | `src/main.cpp` | The `llm` program |
 
@@ -88,6 +89,7 @@ python tools/dump_tokenizer_reference.py models/gpt2  # expected token IDs for t
 | `-s, --seed` | random | RNG seed; the seed used is printed at the end |
 | `--greedy` | off | Always pick the most likely token |
 | `--no-stop` | off | Keep going after the end-of-text token |
+| `-j, --threads` | half the hardware threads | Threads for matmuls and attention; the text is the same for any number |
 
 The generated text goes to stdout, and timing and stats go to stderr, so
 `llm ... > out.txt` saves only the text. Exit code 2 means bad arguments, and
@@ -104,12 +106,12 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | `mmap` | The mapping wrapper: zero-copy views, file descriptor closed after mapping, move semantics, error cases |
 | `safetensors` | 19 hand-made files, valid and broken: bad headers, overlapping or out-of-range offsets, wrong dtypes, unaligned data |
-| `ops` | 36 tests: each op against hand-computed values and against slow reference code |
-| `gpt2` | 26 tests: config parsing, loading errors, causality and state reuse on a tiny random model, then the output of every layer and the logits at every position against PyTorch. If they differ, the test names the first layer that went wrong |
+| `ops` | 38 tests: each op against hand-computed values and against slow reference code |
+| `gpt2` | 27 tests: config parsing, loading errors, causality and state reuse on a tiny random model, then the output of every layer and the logits at every position against PyTorch. If they differ, the test names the first layer that went wrong |
 | `tokenizer` | 28 tests: pre-tokenizer, merges, round trips, and token IDs for 400 strings against Hugging Face (the expected IDs agree between two independent tokenizers) |
 | `generate` | 24 tests: sampler statistics and edge cases, the generation loop with a fake model (with and without the KV cache), and 20 greedy tokens against Hugging Face `generate()` |
 | `thread_pool` | 15 tests: every index exactly once, the split, truly concurrent chunks, 10,000 calls in a row, results equal to a serial loop, exceptions, nested calls, several callers at once. Also clean under ThreadSanitizer (`-DENGINE_TSAN=ON`) |
-| `no_alloc` | 9 tests: replaces the global `operator new`/`delete` with counting versions and checks that tokens 2..N of generation make zero heap allocations (greedy, top-k, full sampling, with and without the KV cache; tiny model and real GPT-2), and that `parallel_for` doesn't allocate |
+| `no_alloc` | 10 tests: replaces the global `operator new`/`delete` with counting versions and checks that tokens 2..N of generation make zero heap allocations (greedy, top-k, full sampling, with and without the KV cache; tiny model and real GPT-2), and that `parallel_for` doesn't allocate |
 
 The `gpt2`, `tokenizer` and `generate` tests are skipped if `models/gpt2` is
 missing. Set `ENGINE_GPT2_DIR` to use a different folder.
@@ -200,7 +202,7 @@ measured before/after number, so every speed-up can be reproduced.
 - [x] Baseline numbers recorded and tagged `opt-0-naive`
 - [x] KV cache: prompt once, then one token per step (tested bit-identical to the full forward)
 - [x] Zero heap allocations per generated token, proven by a test that counts every `operator new` (tag `opt-1-kvcache`)
-- [ ] Multi-threaded matmul and attention
+- [x] Multi-threaded matmul and attention (`bench_generate -j 1,2,4,8` measures the scaling), tag `opt-2-threads`
 - [ ] Cache-blocked matmul, then AVX2 kernels; hardware counters with `perf stat`
 - [ ] int8 weight quantization, with the quality loss measured
 - [ ] Before/after results table in this README

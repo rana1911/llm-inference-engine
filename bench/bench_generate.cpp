@@ -48,6 +48,7 @@
 #include "generate/generator.h"
 #include "generate/sampler.h"
 #include "model/gpt2.h"
+#include "runtime/thread_pool.h"
 #include "tokenizer/bpe.h"
 
 namespace {
@@ -58,12 +59,14 @@ constexpr const char* kUsage =
     "  -c, --contexts LIST    prompt lengths, comma-separated (default: 32,128,512)\n"
     "  -d, --decode N         tokens timed after the first one (default: 4)\n"
     "  -r, --runs N           runs per length; the median is reported (default: 5)\n"
+    "  -j, --threads LIST     thread counts to measure, comma-separated (default: 1)\n"
     "      --no-kv-cache      re-run the whole sequence every step (the opt-0-naive way)\n"
     "  -h, --help\n";
 
 struct Options {
     std::string model_dir = "models/gpt2";
     std::vector<int> contexts = {32, 128, 512};
+    std::vector<int> threads = {1};
     int decode = 4;
     int runs = 5;
     bool kv_cache = true;
@@ -76,6 +79,17 @@ int parse_int(std::string_view s, const char* what) {
         throw std::invalid_argument(std::string(what) + " must be a positive integer, got '" +
                                     std::string(s) + "'");
     return v;
+}
+
+std::vector<int> parse_list(std::string_view list, const char* what) {
+    std::vector<int> out;
+    while (!list.empty()) {
+        const size_t comma = list.find(',');
+        out.push_back(parse_int(list.substr(0, comma), what));
+        list = comma == std::string_view::npos ? "" : list.substr(comma + 1);
+    }
+    if (out.empty()) throw std::invalid_argument(std::string(what) + ": empty list");
+    return out;
 }
 
 Options parse_args(int argc, char** argv) {
@@ -92,13 +106,9 @@ Options parse_args(int argc, char** argv) {
         } else if (a == "-m" || a == "--model") {
             opt.model_dir = value();
         } else if (a == "-c" || a == "--contexts") {
-            opt.contexts.clear();
-            std::string_view list = value();
-            while (!list.empty()) {
-                const size_t comma = list.find(',');
-                opt.contexts.push_back(parse_int(list.substr(0, comma), "each context length"));
-                list = comma == std::string_view::npos ? "" : list.substr(comma + 1);
-            }
+            opt.contexts = parse_list(value(), "each context length");
+        } else if (a == "-j" || a == "--threads") {
+            opt.threads = parse_list(value(), "each thread count");
         } else if (a == "-d" || a == "--decode") {
             opt.decode = parse_int(value(), "--decode");
         } else if (a == "-r" || a == "--runs") {
@@ -109,7 +119,6 @@ Options parse_args(int argc, char** argv) {
             throw std::invalid_argument("unknown option '" + std::string(a) + "'");
         }
     }
-    if (opt.contexts.empty()) throw std::invalid_argument("--contexts is empty");
     return opt;
 }
 
@@ -156,7 +165,7 @@ int main(int argc, char** argv) {
 #endif
         using clock = std::chrono::steady_clock;
         const auto t_load = clock::now();
-        const engine::Gpt2 model(opt.model_dir);
+        engine::Gpt2 model(opt.model_dir);
         const engine::BpeTokenizer tok = engine::BpeTokenizer::from_dir(opt.model_dir);
         const double load_ms =
             std::chrono::duration<double, std::milli>(clock::now() - t_load).count();
@@ -172,7 +181,7 @@ int main(int argc, char** argv) {
         }
 
         std::printf("model    %s\n", cfg.describe().c_str());
-        std::printf("cpu      %s (%u hardware threads; engine uses 1 thread)\n",
+        std::printf("cpu      %s (%u hardware threads)\n",
                     cpu_name().c_str(), std::thread::hardware_concurrency());
         std::printf("load     %.0f ms (config, weights, tokenizer)\n", load_ms);
         std::printf("method   prompt of L tokens, then %d+1 greedy tokens; median of %d runs; "
@@ -191,38 +200,44 @@ int main(int argc, char** argv) {
         }
 
         struct Row {
-            int L;
+            int threads, L;
             double prefill_ms, decode_ms;
         };
         std::vector<Row> rows;
 
-        std::printf("%8s %14s %16s %14s\n", "context", "prefill (ms)", "decode (ms/tok)",
-                    "decode tok/s");
-        for (int L : opt.contexts) {
-            const std::vector<int32_t> prompt =
-                make_prompt(L, static_cast<int32_t>(cfg.vocab_size));
-            std::vector<double> prefill, decode;
-            for (int run = 0; run < opt.runs; ++run) {
-                const engine::GenerateResult r = gen.generate_ids(prompt, gcfg, sampler);
-                if (r.generated_tokens() != static_cast<size_t>(opt.decode + 1))
-                    throw std::runtime_error("generated " + std::to_string(r.generated_tokens()) +
-                                             " tokens, expected " +
-                                             std::to_string(opt.decode + 1));
-                prefill.push_back(r.prompt_ms);
-                decode.push_back((r.total_ms - r.prompt_ms) / opt.decode);
+        std::printf("%8s %8s %14s %16s %14s\n", "threads", "context", "prefill (ms)",
+                    "decode (ms/tok)", "decode tok/s");
+        for (int n_threads : opt.threads) {
+            engine::ThreadPool pool(n_threads);
+            model.set_thread_pool(&pool);
+            for (int L : opt.contexts) {
+                const std::vector<int32_t> prompt =
+                    make_prompt(L, static_cast<int32_t>(cfg.vocab_size));
+                std::vector<double> prefill, decode;
+                for (int run = 0; run < opt.runs; ++run) {
+                    const engine::GenerateResult r = gen.generate_ids(prompt, gcfg, sampler);
+                    if (r.generated_tokens() != static_cast<size_t>(opt.decode + 1))
+                        throw std::runtime_error(
+                            "generated " + std::to_string(r.generated_tokens()) +
+                            " tokens, expected " + std::to_string(opt.decode + 1));
+                    prefill.push_back(r.prompt_ms);
+                    decode.push_back((r.total_ms - r.prompt_ms) / opt.decode);
+                }
+                const Row row{n_threads, L, median(prefill), median(decode)};
+                rows.push_back(row);
+                std::printf("%8d %8d %14.1f %16.1f %14.2f\n", row.threads, row.L,
+                            row.prefill_ms, row.decode_ms, 1000.0 / row.decode_ms);
+                std::fflush(stdout);
             }
-            const Row row{L, median(prefill), median(decode)};
-            rows.push_back(row);
-            std::printf("%8d %14.1f %16.1f %14.2f\n", row.L, row.prefill_ms, row.decode_ms,
-                        1000.0 / row.decode_ms);
-            std::fflush(stdout);
+            model.set_thread_pool(nullptr);  // the pool is destroyed at the end of this loop
         }
 
         // Ready to paste into bench/results.md (fill in the stage and commit yourself).
-        std::printf("\nFor bench/results.md (stage | commit | context | prefill ms | decode ms/tok | tok/s):\n");
+        std::printf("\nFor bench/results.md (stage | commit | threads | context | prefill ms | "
+                    "decode ms/tok | tok/s):\n");
         for (const Row& r : rows)
-            std::printf("| opt-?  | <commit> | %d | %.1f | %.1f | %.2f |\n", r.L, r.prefill_ms,
-                        r.decode_ms, 1000.0 / r.decode_ms);
+            std::printf("| opt-?  | <commit> | %d | %d | %.1f | %.1f | %.2f |\n", r.threads, r.L,
+                        r.prefill_ms, r.decode_ms, 1000.0 / r.decode_ms);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "bench_generate: error: %s\n", e.what());
         return 1;

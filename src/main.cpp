@@ -7,6 +7,7 @@
 // Generated text goes to stdout as it's produced; the settings and timing go to stderr,
 // so `./build/llm ... > out.txt` saves only the text.
 
+#include <algorithm>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +35,8 @@ constexpr const char* kUsage = R"(usage: llm --prompt TEXT [options]
   -k, --top-k K           only choose among the K likeliest tokens; 0 = all (default: 40)
   -s, --seed S            random seed; the same seed repeats the same text
                           (default: random, printed at the end)
+  -j, --threads N         threads for the matmuls and attention
+                          (default: half the hardware threads, i.e. about one per core)
       --greedy            always take the likeliest token (same as --temperature 0)
       --no-stop           keep going past <|endoftext|>
   -h, --help              show this help
@@ -49,6 +52,7 @@ struct Options {
     uint64_t seed = 0;
     bool have_seed = false;
     bool stop_at_eos = true;
+    int threads = std::max(1, engine::ThreadPool::hardware_threads() / 2);
 };
 
 struct UsageError : std::runtime_error {
@@ -91,6 +95,9 @@ Options parse_args(int argc, char** argv) {
         } else if (a == "-s" || a == "--seed") {
             o.seed = parse_number<uint64_t>(a, value());
             o.have_seed = true;
+        } else if (a == "-j" || a == "--threads") {
+            o.threads = parse_number<int>(a, value());
+            if (o.threads < 1) throw UsageError("--threads must be at least 1");
         } else if (a == "--greedy") {
             o.temperature = 0.0f;
         } else if (a == "--no-stop") {
@@ -116,7 +123,9 @@ int main(int argc, char** argv) {
     }
 
     try {
-        const engine::Gpt2 model(opt.model_dir);
+        engine::ThreadPool pool(opt.threads);
+        engine::Gpt2 model(opt.model_dir);
+        model.set_thread_pool(&pool);
         const engine::BpeTokenizer tokenizer = engine::BpeTokenizer::from_dir(opt.model_dir);
         engine::Sampler sampler({opt.temperature, opt.top_k, opt.seed});
         const engine::Generator generator(model, tokenizer);
@@ -135,10 +144,10 @@ int main(int argc, char** argv) {
         const size_t after_first = r.generated_tokens() > 0 ? r.generated_tokens() - 1 : 0;
         std::fprintf(stderr,
                      "\n[%s | prompt %zu tokens, generated %zu tokens | stop: %s]\n"
-                     "[temperature %g, top-k %d, seed %llu | first token %.0f ms, then %.2f tokens/s]\n",
+                     "[temperature %g, top-k %d, seed %llu, %d threads | first token %.0f ms, then %.2f tokens/s]\n",
                      model.config().describe().c_str(), r.prompt_tokens, r.generated_tokens(),
                      engine::stop_reason_name(r.stop), static_cast<double>(opt.temperature), opt.top_k,
-                     static_cast<unsigned long long>(opt.seed), r.prompt_ms,
+                     static_cast<unsigned long long>(opt.seed), opt.threads, r.prompt_ms,
                      gen_s > 0 ? static_cast<double>(after_first) / gen_s : 0.0);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "llm: error: %s\n", e.what());
