@@ -32,6 +32,9 @@ of context.
 | opt-2-threads (8 threads) | d15597f | 32 | 143.5 | 22.1 | 45.15 |
 | opt-2-threads (8 threads) | d15597f | 128 | 498.8 | 22.1 | 45.22 |
 | opt-2-threads (8 threads) | d15597f | 512 | 2154.0 | 23.6 | 42.37 |
+| opt-3-tiled (8 threads) | 0781197 | 32 | 84.8 | 22.2 | 45.04 |
+| opt-3-tiled (8 threads) | 0781197 | 128 | 273.8 | 24.8 | 40.40 |
+| opt-3-tiled (8 threads) | 0781197 | 512 | 1106.3 | 27.2 | 36.80 |
 
 **opt-0-naive:** no KV cache, so every new token re-runs the whole sequence: decode at
 context L costs about as much as a prefill of L tokens, and gets slower as the text
@@ -56,6 +59,13 @@ of weights from RAM for every token. Those are the targets of the next stages.
 entry) and attention (split by head) run on a thread pool. Output is bit-identical for
 any thread count. Overall, decoding at L = 512 is now **229x faster than opt-0-naive**
 (5413 → 23.6 ms per token).
+
+**opt-3-tiled:** the four per-layer matmuls work on 128 x 256 blocks of the weights that
+stay in L2 and use each block for 4 prompt rows at a time, instead of reading the whole
+weight matrix again for every row. Prefill is **1.7x faster at 8 threads** (1.9x against
+the Dec 26 numbers above, measured on a different day; the same-session comparison below
+is the fair one). Decode is unchanged, as expected: one token gives the blocks nothing to
+reuse, so decoding keeps the old loop. Output is bit-identical to opt-2.
 
 ### Thread scaling (`opt-2-threads`, d15597f)
 
@@ -92,12 +102,34 @@ Not perfect scaling even at 2 threads (1.4x) because the parts that stay single-
 (LayerNorm, GELU, residual adds, sampling), waking the threads about 60 times per token,
 and the CPU's mix of 6 performance and 4 efficiency cores all take a share.
 
+### opt-3-tiled against opt-2-threads, same session
+
+Both builds measured back to back on Dec 29 (`opt-2-threads` checked out in a
+`git worktree`), so the laptop's conditions are the same for both. The same build can
+vary by 10-30% from one day to another on this laptop (temperature, power, which cores
+Windows picks), which is why the stages are compared in one session.
+
+| Threads | Context L | opt-2 prefill (ms) | opt-3 prefill (ms) | Prefill speed-up | opt-2 decode (ms/token) | opt-3 decode (ms/token) |
+|---|---|---|---|---|---|---|
+| 1 | 32 | 379.0 | 258.9 | 1.46x | 43.3 | 43.0 |
+| 1 | 128 | 1250.2 | 1016.6 | 1.23x | 42.3 | 43.2 |
+| 1 | 512 | 5745.7 | 4131.0 | 1.39x | 54.9 | 45.9 |
+| 8 | 32 | 141.1 | 84.8 | 1.66x | 22.8 | 22.2 |
+| 8 | 128 | 462.8 | 273.8 | 1.69x | 24.6 | 24.8 |
+| 8 | 512 | 1895.8 | 1106.3 | 1.71x | 26.8 | 27.2 |
+
+Tiling helps more with 8 threads than with 1: the naive loop's threads all stream the
+weights through the shared L3 at once, and tiling cuts that shared traffic. The kernel
+is still plain C++ that the compiler turns into 4-wide SSE, and each weight it loads
+costs 4 loads and 4 stores of output values, so it is limited by L1 traffic. Keeping the
+output block in AVX2 registers (`opt-4-avx2`) is the next step. Cache-miss counts need
+hardware counters, which WSL2 does not expose; they will be added from a native Linux run.
+
 ## Ops (`bench_ops`)
 
 Median of 5 (`--benchmark_repetitions=5 --benchmark_report_aggregates_only=true`).
-Measured once at `opt-0-naive`. The KV cache changes how many tokens each step
-processes, not how fast a kernel is, and `bench_ops` times single-threaded kernels, so
-these are re-measured from `opt-3-tiled` on, when the kernels themselves change.
+Measured at `opt-0-naive`, then from `opt-3-tiled` on, when the kernels themselves
+change. The KV cache and threads don't change how fast a single-threaded kernel is.
 T = tokens processed at once (1 = one decode step, 128 = a 128-token prompt).
 
 | Stage | Op | Shape | Time | GFLOP/s |
@@ -111,6 +143,15 @@ T = tokens processed at once (1 = one decode step, 128 = a 128-token prompt).
 | opt-0-naive | MatmulBt logits | T=1, 768 → 50257 | 19.3 ms | 4.0 |
 | opt-0-naive | Attention | T=128, 12 heads | 2.57 ms | 9.9 |
 | opt-0-naive | Attention | T=512 | 41.1 ms | 9.8 |
+| opt-3-tiled | Matmul QKV | T=128 | 17.7 ms | 25.6 |
+| opt-3-tiled | Matmul attention proj | T=128 | 5.49 ms | 27.5 |
+| opt-3-tiled | Matmul MLP up | T=128 | 23.6 ms | 25.6 |
+| opt-3-tiled | Matmul MLP down | T=128 | 21.8 ms | 27.7 |
+
+Tiled against naive in the same `opt-3-tiled` run (`Matmul_*` against `MatmulNaive_*`,
+T = 128): QKV 23.0 → 17.7 ms (1.30x), attention proj 7.87 → 5.49 ms (1.43x), MLP up
+34.8 → 23.6 ms (1.47x), MLP down 37.0 → 21.8 ms (1.70x). At T = 1 both run the same naive
+loop, so their T = 1 rows differ only by run-to-run variation and are not listed.
 
 LayerNorm (0.9 µs per token), GELU (20 µs per token) and the logits softmax (171 µs)
 are under 1 ms per token in total, so they are not tracked here.

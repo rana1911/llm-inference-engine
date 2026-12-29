@@ -1,0 +1,80 @@
+2026-12-29T14:15:11+00:00
+Running ./build-release/bench_ops
+Run on (16 X 2688 MHz CPU s)
+CPU Caches:
+  L1 Data 48 KiB (x8)
+  L1 Instruction 32 KiB (x8)
+  L2 Unified 1280 KiB (x8)
+  L3 Unified 24576 KiB (x1)
+Load Average: 2.21, 1.01, 0.43
+---------------------------------------------------------------------------------------------
+Benchmark                                   Time             CPU   Iterations UserCounters...
+---------------------------------------------------------------------------------------------
+BM_Matmul_QKV/1_mean                      241 us          241 us            5 GFLOP/s=14.7124/s
+BM_Matmul_QKV/1_median                    241 us          240 us            5 GFLOP/s=14.7374/s
+BM_Matmul_QKV/1_stddev                   2.80 us         2.81 us            5 GFLOP/s=0.172388/s
+BM_Matmul_QKV/1_cv                       1.16 %          1.17 %             5 GFLOP/s=1.17%
+BM_Matmul_QKV/128_mean                  17569 us        17567 us            5 GFLOP/s=25.8018/s
+BM_Matmul_QKV/128_median                17713 us        17710 us            5 GFLOP/s=25.5775/s
+BM_Matmul_QKV/128_stddev                  487 us          487 us            5 GFLOP/s=0.737182/s
+BM_Matmul_QKV/128_cv                     2.77 %          2.77 %             5 GFLOP/s=2.86%
+BM_Matmul_AttnProj/1_mean                74.8 us         74.8 us            5 GFLOP/s=15.7629/s
+BM_Matmul_AttnProj/1_median              74.9 us         74.9 us            5 GFLOP/s=15.7478/s
+BM_Matmul_AttnProj/1_stddev             0.423 us        0.421 us            5 GFLOP/s=0.0888761/s
+BM_Matmul_AttnProj/1_cv                  0.56 %          0.56 %             5 GFLOP/s=0.56%
+BM_Matmul_AttnProj/128_mean              5488 us         5487 us            5 GFLOP/s=27.5183/s
+BM_Matmul_AttnProj/128_median            5486 us         5485 us            5 GFLOP/s=27.5264/s
+BM_Matmul_AttnProj/128_stddev            8.01 us         6.73 us            5 GFLOP/s=0.0337225/s
+BM_Matmul_AttnProj/128_cv                0.15 %          0.12 %             5 GFLOP/s=0.12%
+BM_Matmul_MlpUp/1_mean                    328 us          328 us            5 GFLOP/s=14.409/s
+BM_Matmul_MlpUp/1_median                  325 us          325 us            5 GFLOP/s=14.5115/s
+BM_Matmul_MlpUp/1_stddev                 9.93 us         9.92 us            5 GFLOP/s=0.435259/s
+BM_Matmul_MlpUp/1_cv                     3.03 %          3.03 %             5 GFLOP/s=3.02%
+BM_Matmul_MlpUp/128_mean                23668 us        23667 us            5 GFLOP/s=25.5244/s
+BM_Matmul_MlpUp/128_median              23613 us        23612 us            5 GFLOP/s=25.5797/s
+BM_Matmul_MlpUp/128_stddev                331 us          331 us            5 GFLOP/s=0.356834/s
+BM_Matmul_MlpUp/128_cv                   1.40 %          1.40 %             5 GFLOP/s=1.40%
+BM_Matmul_MlpDown/1_mean                  298 us          298 us            5 GFLOP/s=15.8305/s
+BM_Matmul_MlpDown/1_median                299 us          299 us            5 GFLOP/s=15.7732/s
+BM_Matmul_MlpDown/1_stddev               8.66 us         8.60 us            5 GFLOP/s=0.45441/s
+BM_Matmul_MlpDown/1_cv                   2.90 %          2.88 %             5 GFLOP/s=2.87%
+BM_Matmul_MlpDown/128_mean              21728 us        21727 us            5 GFLOP/s=27.7987/s
+BM_Matmul_MlpDown/128_median            21767 us        21766 us            5 GFLOP/s=27.749/s
+BM_Matmul_MlpDown/128_stddev              116 us          116 us            5 GFLOP/s=0.148242/s
+BM_Matmul_MlpDown/128_cv                 0.53 %          0.53 %             5 GFLOP/s=0.53%
+BM_MatmulNaive_QKV/1_mean                 184 us          184 us            5 GFLOP/s=19.2648/s
+BM_MatmulNaive_QKV/1_median               184 us          184 us            5 GFLOP/s=19.2747/s
+BM_MatmulNaive_QKV/1_stddev              2.30 us         2.27 us            5 GFLOP/s=0.240296/s
+BM_MatmulNaive_QKV/1_cv                  1.25 %          1.24 %             5 GFLOP/s=1.25%
+BM_MatmulNaive_QKV/128_mean             23189 us        23188 us            5 GFLOP/s=19.5488/s
+BM_MatmulNaive_QKV/128_median           23036 us        23036 us            5 GFLOP/s=19.6646/s
+BM_MatmulNaive_QKV/128_stddev             681 us          682 us            5 GFLOP/s=0.568525/s
+BM_MatmulNaive_QKV/128_cv                2.94 %          2.94 %             5 GFLOP/s=2.91%
+BM_MatmulNaive_AttnProj/1_mean           60.4 us         60.4 us            5 GFLOP/s=19.5204/s
+BM_MatmulNaive_AttnProj/1_median         60.2 us         60.2 us            5 GFLOP/s=19.5808/s
+BM_MatmulNaive_AttnProj/1_stddev        0.837 us        0.837 us            5 GFLOP/s=0.271171/s
+BM_MatmulNaive_AttnProj/1_cv             1.38 %          1.38 %             5 GFLOP/s=1.39%
+BM_MatmulNaive_AttnProj/128_mean         7856 us         7856 us            5 GFLOP/s=19.2212/s
+BM_MatmulNaive_AttnProj/128_median       7873 us         7872 us            5 GFLOP/s=19.1802/s
+BM_MatmulNaive_AttnProj/128_stddev       60.8 us         60.9 us            5 GFLOP/s=0.149393/s
+BM_MatmulNaive_AttnProj/128_cv           0.77 %          0.78 %             5 GFLOP/s=0.78%
+BM_MatmulNaive_MlpUp/1_mean               264 us          264 us            5 GFLOP/s=17.8589/s
+BM_MatmulNaive_MlpUp/1_median             265 us          265 us            5 GFLOP/s=17.8301/s
+BM_MatmulNaive_MlpUp/1_stddev            1.66 us         1.66 us            5 GFLOP/s=0.112062/s
+BM_MatmulNaive_MlpUp/1_cv                0.63 %          0.63 %             5 GFLOP/s=0.63%
+BM_MatmulNaive_MlpUp/128_mean           34896 us        34880 us            5 GFLOP/s=17.3214/s
+BM_MatmulNaive_MlpUp/128_median         34818 us        34817 us            5 GFLOP/s=17.3473/s
+BM_MatmulNaive_MlpUp/128_stddev           671 us          686 us            5 GFLOP/s=0.341615/s
+BM_MatmulNaive_MlpUp/128_cv              1.92 %          1.97 %             5 GFLOP/s=1.97%
+BM_MatmulNaive_MlpDown/1_mean             306 us          306 us            5 GFLOP/s=15.4565/s
+BM_MatmulNaive_MlpDown/1_median           297 us          297 us            5 GFLOP/s=15.8992/s
+BM_MatmulNaive_MlpDown/1_stddev          15.3 us         15.4 us            5 GFLOP/s=0.765126/s
+BM_MatmulNaive_MlpDown/1_cv              5.02 %          5.04 %             5 GFLOP/s=4.95%
+BM_MatmulNaive_MlpDown/128_mean         37009 us        37007 us            5 GFLOP/s=16.329/s
+BM_MatmulNaive_MlpDown/128_median       37039 us        37035 us            5 GFLOP/s=16.3082/s
+BM_MatmulNaive_MlpDown/128_stddev         940 us          940 us            5 GFLOP/s=0.414864/s
+BM_MatmulNaive_MlpDown/128_cv            2.54 %          2.54 %             5 GFLOP/s=2.54%
+BM_MatmulBt_Logits/1_mean                19.3 ms         19.3 ms            5 GFLOP/s=3.9938/s
+BM_MatmulBt_Logits/1_median              19.3 ms         19.3 ms            5 GFLOP/s=4.00093/s
+BM_MatmulBt_Logits/1_stddev             0.150 ms        0.162 ms            5 GFLOP/s=0.0333137/s
+BM_MatmulBt_Logits/1_cv                  0.78 %          0.84 %             5 GFLOP/s=0.83%
