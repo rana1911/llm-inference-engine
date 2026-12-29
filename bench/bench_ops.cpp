@@ -19,6 +19,7 @@
 //   Matmul/AttnProj  [T,768]  @ [768,768]     attn c_proj
 //   Matmul/MlpUp     [T,768]  @ [768,3072]    mlp c_fc
 //   Matmul/MlpDown   [T,3072] @ [3072,768]    mlp c_proj
+//   MatmulNaive/...  the same four shapes with the week-1 loop, for comparison (Day 23)
 //   MatmulBt/Logits  [T,768]  @ wte^T [768,50257]   final logits (T = 1 only: one row
 //                                                    is what generation needs)
 //   LayerNorm  [T,768]     Gelu  [T,3072]     Softmax  one row of 50257 (the logits)
@@ -65,14 +66,19 @@ void set_flops(benchmark::State& state, double flops_per_call) {
 
 // ---- matmul: out[T,OC] = x[T,C] @ w[C,OC] + b -------------------------------------
 
-void run_matmul(benchmark::State& state, int64_t C, int64_t OC) {
+// naive = true runs the week-1 loop (matmul_cols), false the cache-blocked kernel that
+// the model uses (Day 23), so the two can be compared on the same shapes.
+void run_matmul(benchmark::State& state, int64_t C, int64_t OC, bool naive = false) {
     const int64_t T = state.range(0);
     const auto x = random_vec(T * C, 1);
     const auto w = random_vec(C * OC, 2);
     const auto b = random_vec(OC, 3);
     std::vector<float> out(T * OC);
     for (auto _ : state) {
-        matmul(out.data(), x.data(), w.data(), b.data(), T, C, OC);
+        if (naive)
+            matmul_cols(out.data(), x.data(), w.data(), b.data(), T, C, OC, 0, OC);
+        else
+            matmul(out.data(), x.data(), w.data(), b.data(), T, C, OC);
         benchmark::DoNotOptimize(out.data());
         benchmark::ClobberMemory();
     }
@@ -83,6 +89,10 @@ void BM_Matmul_QKV(benchmark::State& s) { run_matmul(s, kC, 3 * kC); }
 void BM_Matmul_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC); }
 void BM_Matmul_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden); }
 void BM_Matmul_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC); }
+void BM_MatmulNaive_QKV(benchmark::State& s) { run_matmul(s, kC, 3 * kC, true); }
+void BM_MatmulNaive_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC, true); }
+void BM_MatmulNaive_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden, true); }
+void BM_MatmulNaive_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC, true); }
 
 // ---- matmul_bt: the final logits against the tied embedding table ---------------
 
@@ -178,6 +188,10 @@ BENCHMARK(BM_Matmul_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_MlpDown)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulNaive_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulNaive_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulNaive_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulNaive_MlpDown)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulBt_Logits)->Arg(1)->Unit(benchmark::kMillisecond);
 BENCHMARK(BM_LayerNorm)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Gelu)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
