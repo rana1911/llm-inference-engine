@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <random>
@@ -133,6 +134,51 @@ TEST(Matmul, TransposedVersionAgreesWithPlainVersion) {
     ops::matmul_bt(a, x, w_nc, &b);
     ops::matmul(c, x, w_cn, &b);
     EXPECT_CLOSE(a.span<float>(), c.span<float>(), 1e-5, 0);
+}
+
+// ---- Cache-blocked matmul (Day 23) ------------------------------------------------------
+// The tiled kernel adds the products for each output in the same order as the naive one,
+// so they must agree bit for bit. The shapes cross every tile edge: T not a multiple of 4,
+// C not a multiple of 128, OC not a multiple of 256, plus GPT-2's real shapes.
+
+TEST(MatmulTiled, BitIdenticalToNaiveAcrossTileEdges) {
+    for (const auto& [T, C, OC] : {std::tuple<int64_t, int64_t, int64_t>{1, 768, 2304},
+                                   {4, 128, 256}, {7, 300, 600}, {130, 33, 513}, {2, 50, 70},
+                                   {3, 1, 1}, {5, 3072, 768}, {9, 768, 3072}}) {
+        Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), b = Tensor::zeros({OC});
+        fill_random(x, 30);
+        fill_random(w, 31);
+        fill_random(b, 32);
+        for (const float* bias : std::initializer_list<const float*>{b.data<float>(), nullptr}) {
+            std::vector<float> ref(T * OC), out(T * OC, -1.0f);
+            ops::matmul_cols(ref.data(), x.data<float>(), w.data<float>(), bias, T, C, OC, 0,
+                             OC);
+            ops::matmul_tiled_cols(out.data(), x.data<float>(), w.data<float>(), bias, T, C,
+                                   OC, 0, OC);
+            EXPECT_EQ(out, ref) << "T " << T << " C " << C << " OC " << OC
+                                << (bias ? " with bias" : " no bias");
+        }
+    }
+}
+
+TEST(MatmulTiled, WritesOnlyItsColumnRange) {
+    // One thread's share: columns [b, e). Columns outside it belong to other threads and
+    // must not be touched. The range starts and ends off the tile grid.
+    const int64_t T = 6, C = 200, OC = 700, b = 5, e = 517;
+    Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), bias = Tensor::zeros({OC});
+    fill_random(x, 33);
+    fill_random(w, 34);
+    fill_random(bias, 35);
+    std::vector<float> ref(T * OC), out(T * OC, -1.0f);
+    ops::matmul_cols(ref.data(), x.data<float>(), w.data<float>(), bias.data<float>(), T, C,
+                     OC, 0, OC);
+    ops::matmul_tiled_cols(out.data(), x.data<float>(), w.data<float>(), bias.data<float>(), T,
+                           C, OC, b, e);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t o = 0; o < OC; ++o) {
+            const float want = (o >= b && o < e) ? ref[t * OC + o] : -1.0f;
+            ASSERT_EQ(out[t * OC + o], want) << "t=" << t << " o=" << o;
+        }
 }
 
 TEST(Matmul, RejectsWrongShapes) {
@@ -448,7 +494,7 @@ TEST(AttentionWithCache, PrefixFromCacheThenAChunk) {
 
 TEST(Threaded, MatmulAndMatmulBtEqualSingleThreaded) {
     for (const auto& [T, C, OC] : {std::tuple<int64_t, int64_t, int64_t>{1, 24, 72},
-                                   {5, 24, 96}, {3, 64, 7}}) {
+                                   {5, 24, 96}, {3, 64, 7}, {9, 200, 600}}) {
         Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), wt = Tensor::zeros({OC, C}),
                b = Tensor::zeros({OC});
         fill_random(x, 20);
