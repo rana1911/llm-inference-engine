@@ -1,5 +1,5 @@
 #pragma once
-// matmul.h — matrix multiplication for llm-engine (naive version, week 1).
+// matmul.h — matrix multiplication for llm-engine.
 //
 // Two layouts are needed for GPT-2:
 //
@@ -15,9 +15,13 @@
 // Header-only: these are short loops that run millions of times, and keeping
 // them in the header lets the compiler inline them into the caller.
 //
-// "Naive" means no tiling, threads or SIMD yet (those come in weeks 3-4). The loop
-// order is still chosen so that the innermost loop walks memory contiguously.
+// Two kernels for the [in, out] layout:
+//   matmul_cols        the naive loop (week 1), kept as the reference and for benchmarks
+//   matmul_tiled_cols  cache-blocked (Day 23); matmul() uses this one
+// Both add the products for each output in the same order, so they give bit-identical
+// results. No SIMD intrinsics yet (Day 24).
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -52,15 +56,92 @@ inline void matmul_cols(float* out, const float* x, const float* w, const float*
     }
 }
 
+// ---- Cache-blocked version (Day 23) -----------------------------------------------
+//
+// Problem with the naive loop: for every row t of x it streams all of W (C x OC floats,
+// 7-9 MB for GPT-2's big layers) through the cache. With T = 128 prompt tokens W is
+// read 128 times, mostly from L3, which is several times slower than L1/L2.
+//
+// Fix: work on one block of W at a time, small enough to stay in L2, and use it for
+// every row of x before moving on:
+//
+//   for each block of kTileCols output columns
+//     for each block of kTileDepth input features      <- W block: 128 x 256 floats, 128 KB
+//       for each group of 4 rows of x                  <- out block: 4 x 256 floats, 4 KB (L1)
+//         for each input feature i in the block
+//           out[t..t+3][cols] += x[t..t+3][i] * W[i][cols]
+//
+// Each W value loaded is used for 4 rows at once (4 multiply-adds per load instead of 1),
+// and the W block is reused by all T rows while it is still in L2.
+//
+// For decoding (T = 1) there is nothing to reuse: every weight is used once per token,
+// so decoding keeps the naive loop (see below). It is limited by memory bandwidth (Day 22).
+//
+// Every output still gets bias, then x[t,0]*W[0,o], x[t,1]*W[1,o], ... added in that
+// order (the blocks over i run in increasing order), so the result is bit-identical to
+// matmul_cols.
+
+namespace tile {
+inline constexpr int64_t kRows = 4;       // rows of x handled together
+inline constexpr int64_t kCols = 256;     // output columns per block (1 KB of each W row)
+inline constexpr int64_t kDepth = 128;    // input features per block
+}  // namespace tile
+
+namespace detail {
+// out_r[o] += x_r * w[o] for 4 rows r and o in [0, n). __restrict tells the compiler the
+// rows do not overlap each other or w, so it can vectorize without runtime checks.
+inline void axpy4(float* __restrict r0, float* __restrict r1, float* __restrict r2,
+                  float* __restrict r3, const float* __restrict w, float x0, float x1,
+                  float x2, float x3, int64_t n) {
+    for (int64_t o = 0; o < n; ++o) {
+        const float wv = w[o];
+        r0[o] += x0 * wv;
+        r1[o] += x1 * wv;
+        r2[o] += x2 * wv;
+        r3[o] += x3 * wv;
+    }
+}
+
+}  // namespace detail
+
+// Same contract as matmul_cols: writes output columns [o_begin, o_end) only.
+inline void matmul_tiled_cols(float* out, const float* x, const float* w, const float* bias,
+                              int64_t T, int64_t C, int64_t OC, int64_t o_begin,
+                              int64_t o_end) {
+    // Rows that don't fill a group of 4 (all of them when T = 1, i.e. decoding) use the
+    // naive loop. With nothing to reuse, it is faster: it reads W front to back, which the
+    // hardware prefetcher follows, while the blocked loop jumps between rows of W.
+    const int64_t T4 = T - T % tile::kRows;
+    if (T4 < T)
+        matmul_cols(out + T4 * OC, x + T4 * C, w, bias, T - T4, C, OC, o_begin, o_end);
+
+    for (int64_t t = 0; t < T4; ++t)
+        for (int64_t o = o_begin; o < o_end; ++o) out[t * OC + o] = bias ? bias[o] : 0.0f;
+
+    for (int64_t o0 = o_begin; o0 < o_end; o0 += tile::kCols) {
+        const int64_t n = std::min(tile::kCols, o_end - o0);
+        for (int64_t i0 = 0; i0 < C; i0 += tile::kDepth) {
+            const int64_t i1 = std::min(i0 + tile::kDepth, C);
+            for (int64_t t = 0; t < T4; t += tile::kRows) {
+                float* r = out + t * OC + o0;
+                const float* xr = x + t * C;
+                for (int64_t i = i0; i < i1; ++i)
+                    detail::axpy4(r, r + OC, r + 2 * OC, r + 3 * OC, w + i * OC + o0, xr[i],
+                                  xr[C + i], xr[2 * C + i], xr[3 * C + i], n);
+            }
+        }
+    }
+}
+
 // With a pool, the output columns are split across its threads. Splitting columns (not
 // rows) works for decoding too, where T = 1. Every output element is still computed by
 // one thread with the same arithmetic in the same order, so the result is bit-identical
 // to the single-threaded one.
 inline void matmul(float* out, const float* x, const float* w, const float* bias,
                    int64_t T, int64_t C, int64_t OC, ThreadPool* pool = nullptr) {
-    if (!pool) return matmul_cols(out, x, w, bias, T, C, OC, 0, OC);
+    if (!pool) return matmul_tiled_cols(out, x, w, bias, T, C, OC, 0, OC);
     pool->parallel_for(OC, [&](int64_t b, int64_t e) {
-        matmul_cols(out, x, w, bias, T, C, OC, b, e);
+        matmul_tiled_cols(out, x, w, bias, T, C, OC, b, e);
     });
 }
 
