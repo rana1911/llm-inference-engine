@@ -35,6 +35,9 @@ of context.
 | opt-3-tiled (8 threads) | 0781197 | 32 | 84.8 | 22.2 | 45.04 |
 | opt-3-tiled (8 threads) | 0781197 | 128 | 273.8 | 24.8 | 40.40 |
 | opt-3-tiled (8 threads) | 0781197 | 512 | 1106.3 | 27.2 | 36.80 |
+| opt-4-avx2 (8 threads) | 1194166 | 32 | 45.7 | 19.0 | 52.71 |
+| opt-4-avx2 (8 threads) | 1194166 | 128 | 137.7 | 20.6 | 48.49 |
+| opt-4-avx2 (8 threads) | 1194166 | 512 | 662.3 | 21.5 | 46.43 |
 
 **opt-0-naive:** no KV cache, so every new token re-runs the whole sequence: decode at
 context L costs about as much as a prefill of L tokens, and gets slower as the text
@@ -66,6 +69,32 @@ weight matrix again for every row. Prefill is **1.7x faster at 8 threads** (1.9x
 the Dec 26 numbers above, measured on a different day; the same-session comparison below
 is the fair one). Decode is unchanged, as expected: one token gives the blocks nothing to
 reuse, so decoding keeps the old loop. Output is bit-identical to opt-2.
+
+**opt-4-avx2:** both matmul kernels use AVX2 and FMA, which does 8 multiply-adds in one
+instruction. The per-layer matmul keeps opt-3's blocking and holds a 4 x 16 block of the
+output in registers; the logits do their dot products 8 lanes at a time. At 8 threads,
+prefill is **1.7-2.0x faster** than opt-3 (1106 → 662 ms at L = 512) and decode 1.2-1.3x
+(27.2 → 21.5 ms). With 1 thread the gains are larger: prefill 2.2-3.1x and decode
+1.5-1.7x (45.9 → 30.9 ms at L = 512), because the logits alone dropped from 20 to 7 ms.
+
+Decode at 8 threads now reads GPT-2's 500 MB of weights in about 20 ms, roughly 25 GB/s:
+it was already limited by memory bandwidth, and faster arithmetic can't move that much
+further. Smaller weights can, which is the next stage (int8, a quarter of the bytes).
+Decoding at L = 512 is now **252x faster than opt-0-naive** (5413 → 21.5 ms per token).
+
+FMA rounds once per multiply-add instead of twice, so logits change in the last bits;
+they still match PyTorch within the same tolerance, and output is still identical for
+any thread count and with or without the cache. These rows were measured on Dec 30, a
+day after opt-3, so small differences (decode at 8 threads) include day-to-day variation.
+
+| Threads | Context L | opt-3 prefill (ms) | opt-4 prefill (ms) | Prefill speed-up | opt-3 decode (ms/token) | opt-4 decode (ms/token) |
+|---|---|---|---|---|---|---|
+| 1 | 32 | 258.9 | 118.0 | 2.19x | 43.0 | 28.4 |
+| 1 | 128 | 1016.6 | 324.8 | 3.13x | 43.2 | 24.8 |
+| 1 | 512 | 4131.0 | 1715.4 | 2.41x | 45.9 | 30.9 |
+| 8 | 32 | 84.8 | 45.7 | 1.86x | 22.2 | 19.0 |
+| 8 | 128 | 273.8 | 137.7 | 1.99x | 24.8 | 20.6 |
+| 8 | 512 | 1106.3 | 662.3 | 1.67x | 27.2 | 21.5 |
 
 ### Thread scaling (`opt-2-threads`, d15597f)
 
@@ -147,11 +176,28 @@ T = tokens processed at once (1 = one decode step, 128 = a 128-token prompt).
 | opt-3-tiled | Matmul attention proj | T=128 | 5.49 ms | 27.5 |
 | opt-3-tiled | Matmul MLP up | T=128 | 23.6 ms | 25.6 |
 | opt-3-tiled | Matmul MLP down | T=128 | 21.8 ms | 27.7 |
+| opt-4-avx2 | Matmul QKV | T=1 | 209 µs | 16.9 |
+| opt-4-avx2 | Matmul QKV | T=128 | 8.91 ms | 50.8 |
+| opt-4-avx2 | Matmul attention proj | T=128 | 2.37 ms | 63.8 |
+| opt-4-avx2 | Matmul MLP up | T=1 | 204 µs | 23.1 |
+| opt-4-avx2 | Matmul MLP up | T=128 | 9.48 ms | 63.7 |
+| opt-4-avx2 | Matmul MLP down | T=1 | 216 µs | 21.8 |
+| opt-4-avx2 | Matmul MLP down | T=128 | 7.96 ms | 75.8 |
+| opt-4-avx2 | MatmulBt logits | T=1 | 7.05 ms | 10.9 |
 
 Tiled against naive in the same `opt-3-tiled` run (`Matmul_*` against `MatmulNaive_*`,
 T = 128): QKV 23.0 → 17.7 ms (1.30x), attention proj 7.87 → 5.49 ms (1.43x), MLP up
 34.8 → 23.6 ms (1.47x), MLP down 37.0 → 21.8 ms (1.70x). At T = 1 both run the same naive
 loop, so their T = 1 rows differ only by run-to-run variation and are not listed.
+
+AVX2 against the earlier kernels in the same `opt-4-avx2` run (`Matmul_*` against
+`MatmulTiled_*`, T = 128): QKV 18.9 → 8.91 ms (2.13x), attention proj 5.46 → 2.37 ms
+(2.31x), MLP up 25.1 → 9.48 ms (2.65x), MLP down 23.9 → 7.96 ms (3.00x); logits against
+the scalar dot products (`MatmulBtScalar_Logits`) 20.1 → 7.05 ms (2.85x). At 64-76
+GFLOP/s the prompt matmuls run at about half of one core's peak (2 FMA units x 8 floats
+x 2 operations per cycle, about 150 GFLOP/s at full turbo). The T = 1 matmuls gain less
+(up to 1.3x, with 5-20% run-to-run variation): one row has to read every weight once,
+so memory, not arithmetic, sets their speed.
 
 LayerNorm (0.9 µs per token), GELU (20 µs per token) and the logits softmax (171 µs)
 are under 1 ms per token in total, so they are not tracked here.
