@@ -1,19 +1,20 @@
 #pragma once
 // generator.h — the generation loop: prompt in, text out.
 //
-//     ids = tokenizer.encode(prompt)
+//     ids    = tokenizer.encode(prompt)
+//     logits = model.forward(ids, pos 0)               prefill: the whole prompt, once
 //     repeat until a stop condition:
-//         logits = model.forward(ids)          scores for the next token
 //         next   = sampler.sample(logits)
 //         ids.push_back(next); report its text
+//         logits = model.forward([next], its pos)      decode: only the new token
 //
 // Stop conditions: max_new_tokens reached; the model chose <|endoftext|> (which is not
 // added to the output); the context is full (1024 tokens for GPT-2); or the on_token
 // callback returned false.
 //
-// There is no KV cache yet, so every step runs the model over the WHOLE sequence again:
-// step n costs about as much as a prompt of n tokens, and total work grows with the
-// square of the length. Day 17 adds the cache, so each step only processes the new token.
+// Decode steps reuse the keys and values of all earlier tokens from the KV cache.
+// use_kv_cache = false re-runs the whole sequence every step instead (the pre-Day 17
+// behaviour, kept for comparison: step n then costs as much as a prompt of n tokens).
 
 #include <cstdint>
 #include <functional>
