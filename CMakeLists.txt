@@ -136,6 +136,10 @@ add_executable(bench_ops bench/bench_ops.cpp bench/peak_fma.cpp)
 set_source_files_properties(bench/peak_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
 target_link_libraries(bench_ops PRIVATE engine benchmark::benchmark)
 
+# Day 25: decode-step weight reads with and without 2 MB pages.
+add_executable(hugepages experiments/hugepages.cpp)
+target_link_libraries(hugepages PRIVATE engine)
+
 # End to end: prefill time and tokens/s at several context lengths.
 add_executable(bench_generate bench/bench_generate.cpp)
 target_link_libraries(bench_generate PRIVATE engine)
