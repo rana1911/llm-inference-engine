@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace engine::ops::avx2 {
 namespace {
@@ -109,15 +110,28 @@ void matmul_cols_tiles(float* out, const float* x, const float* w, const float* 
         for (int64_t i = 0; i < C; ++i)
             axpy(out + t * OC + o_begin, w + i * OC + o_begin, x[t * C + i], o_end - o_begin);
 
+    if (T4 == 0) return;
+    // Each block of W is first copied into `packed` as panels of 16 columns, each panel
+    // tile_depth rows x 16 floats with no gaps. Rows of W are OC floats apart (3-12 KB);
+    // read in place, a 16-column strip of them falls into the same few L1 cache sets and
+    // evicts itself. Packed, the strip is one contiguous run. The copy is paid once per
+    // block and reused by every group of 4 rows.
+    thread_local std::vector<float> packed;
+    packed.resize(tile_depth * (tile_cols + 16));
     for (int64_t o0 = o_begin; o0 < o_end; o0 += tile_cols) {
         const int64_t o1 = std::min(o0 + tile_cols, o_end);
+        const int64_t n16 = (o1 - o0) / 16 * 16;  // columns covered by 16-wide panels
         for (int64_t i0 = 0; i0 < C; i0 += tile_depth) {
-            const int64_t i1 = std::min(i0 + tile_depth, C);
+            const int64_t i1 = std::min(i0 + tile_depth, C), d = i1 - i0;
+            for (int64_t j = 0; j < n16; j += 16)
+                for (int64_t i = 0; i < d; ++i)
+                    std::copy_n(w + (i0 + i) * OC + o0 + j, 16, packed.data() + j * d + i * 16);
             for (int64_t t = 0; t < T4; t += kRows) {
                 float* r = out + t * OC;
                 const float* xr = x + t * C;
-                int64_t j = o0;
-                for (; j + 16 <= o1; j += 16) block_4x16(r + j, OC, xr, C, w + j, OC, i0, i1);
+                for (int64_t j = 0; j < n16; j += 16)
+                    block_4x16(r + o0 + j, OC, xr + i0, C, packed.data() + j * d, 16, 0, d);
+                int64_t j = o0 + n16;
                 for (; j + 8 <= o1; j += 8) block_4x8(r + j, OC, xr, C, w + j, OC, i0, i1);
                 for (; j < o1; ++j) block_4x1(r + j, OC, xr, C, w + j, OC, i0, i1);
             }
