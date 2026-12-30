@@ -19,9 +19,13 @@
 //   Matmul/AttnProj  [T,768]  @ [768,768]     attn c_proj
 //   Matmul/MlpUp     [T,768]  @ [768,3072]    mlp c_fc
 //   Matmul/MlpDown   [T,3072] @ [3072,768]    mlp c_proj
-//   MatmulNaive/...  the same four shapes with the week-1 loop, for comparison (Day 23)
+//   MatmulTiled/...  the same four shapes with the Day 23 kernel (no SIMD intrinsics)
+//   MatmulNaive/...  the same four shapes with the week-1 loop
 //   MatmulBt/Logits  [T,768]  @ wte^T [768,50257]   final logits (T = 1 only: one row
 //                                                    is what generation needs)
+//   MatmulBtScalar/Logits  the same with the pre-AVX2 dot products
+//
+// Matmul_* and MatmulBt_* are what the model runs (AVX2 + FMA from Day 24).
 //   LayerNorm  [T,768]     Gelu  [T,3072]     Softmax  one row of 50257 (the logits)
 //   Attention  12 heads, head size 64, T tokens (the work grows with T^2)
 //
@@ -66,17 +70,20 @@ void set_flops(benchmark::State& state, double flops_per_call) {
 
 // ---- matmul: out[T,OC] = x[T,C] @ w[C,OC] + b -------------------------------------
 
-// naive = true runs the week-1 loop (matmul_cols), false the cache-blocked kernel that
-// the model uses (Day 23), so the two can be compared on the same shapes.
-void run_matmul(benchmark::State& state, int64_t C, int64_t OC, bool naive = false) {
+// The model's kernel (AVX2, Day 24) and the two before it, on the same shapes.
+enum class Kernel { Avx2, Tiled, Naive };
+
+void run_matmul(benchmark::State& state, int64_t C, int64_t OC, Kernel k = Kernel::Avx2) {
     const int64_t T = state.range(0);
     const auto x = random_vec(T * C, 1);
     const auto w = random_vec(C * OC, 2);
     const auto b = random_vec(OC, 3);
     std::vector<float> out(T * OC);
     for (auto _ : state) {
-        if (naive)
+        if (k == Kernel::Naive)
             matmul_cols(out.data(), x.data(), w.data(), b.data(), T, C, OC, 0, OC);
+        else if (k == Kernel::Tiled)
+            matmul_tiled_cols(out.data(), x.data(), w.data(), b.data(), T, C, OC, 0, OC);
         else
             matmul(out.data(), x.data(), w.data(), b.data(), T, C, OC);
         benchmark::DoNotOptimize(out.data());
@@ -89,25 +96,36 @@ void BM_Matmul_QKV(benchmark::State& s) { run_matmul(s, kC, 3 * kC); }
 void BM_Matmul_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC); }
 void BM_Matmul_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden); }
 void BM_Matmul_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC); }
-void BM_MatmulNaive_QKV(benchmark::State& s) { run_matmul(s, kC, 3 * kC, true); }
-void BM_MatmulNaive_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC, true); }
-void BM_MatmulNaive_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden, true); }
-void BM_MatmulNaive_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC, true); }
+void BM_MatmulTiled_QKV(benchmark::State& s) { run_matmul(s, kC, 3 * kC, Kernel::Tiled); }
+void BM_MatmulTiled_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC, Kernel::Tiled); }
+void BM_MatmulTiled_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden, Kernel::Tiled); }
+void BM_MatmulTiled_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC, Kernel::Tiled); }
+void BM_MatmulNaive_QKV(benchmark::State& s) { run_matmul(s, kC, 3 * kC, Kernel::Naive); }
+void BM_MatmulNaive_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC, Kernel::Naive); }
+void BM_MatmulNaive_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden, Kernel::Naive); }
+void BM_MatmulNaive_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC, Kernel::Naive); }
 
 // ---- matmul_bt: the final logits against the tied embedding table ---------------
 
-void BM_MatmulBt_Logits(benchmark::State& state) {
+// scalar = true runs the pre-AVX2 dot-product loop, for comparison (Day 24).
+void run_matmul_bt(benchmark::State& state, bool scalar) {
     const int64_t T = state.range(0);
     const auto x = random_vec(T * kC, 4);
     const auto wte = random_vec(kVocab * kC, 5);  // [vocab, C], about 154 MB
     std::vector<float> out(T * kVocab);
     for (auto _ : state) {
-        matmul_bt(out.data(), x.data(), wte.data(), nullptr, T, kC, kVocab);
+        if (scalar)
+            matmul_bt_cols(out.data(), x.data(), wte.data(), nullptr, T, kC, kVocab, 0, kVocab);
+        else
+            matmul_bt(out.data(), x.data(), wte.data(), nullptr, T, kC, kVocab);
         benchmark::DoNotOptimize(out.data());
         benchmark::ClobberMemory();
     }
     set_flops(state, 2.0 * T * kC * kVocab);
 }
+
+void BM_MatmulBt_Logits(benchmark::State& s) { run_matmul_bt(s, false); }
+void BM_MatmulBtScalar_Logits(benchmark::State& s) { run_matmul_bt(s, true); }
 
 // ---- layernorm, gelu, softmax ------------------------------------------------------
 
@@ -188,11 +206,16 @@ BENCHMARK(BM_Matmul_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Matmul_MlpDown)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulTiled_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulTiled_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulTiled_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_MatmulTiled_MlpDown)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_MlpDown)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulBt_Logits)->Arg(1)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_MatmulBtScalar_Logits)->Arg(1)->Unit(benchmark::kMillisecond);
 BENCHMARK(BM_LayerNorm)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Gelu)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_Softmax_Logits)->Unit(benchmark::kMicrosecond);
