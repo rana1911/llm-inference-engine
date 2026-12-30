@@ -18,6 +18,17 @@ namespace engine::ops::avx2 {
 void matmul_cols(float* out, const float* x, const float* w, const float* bias, int64_t T,
                  int64_t C, int64_t OC, int64_t o_begin, int64_t o_end);
 
+// Block of W that matmul_cols works on: tile_depth rows x tile_cols columns, reused by
+// every group of 4 rows of x while it stays in L2. Chosen with the tile sweep in
+// bench_ops (Day 25).
+inline constexpr int64_t kTileCols = 256;
+inline constexpr int64_t kTileDepth = 128;
+
+// matmul_cols with any block size, for the tile sweep.
+void matmul_cols_tiles(float* out, const float* x, const float* w, const float* bias,
+                       int64_t T, int64_t C, int64_t OC, int64_t o_begin, int64_t o_end,
+                       int64_t tile_cols, int64_t tile_depth);
+
 // out[T, N] = x[T, C] @ w[N, C]^T + bias: one dot product per output, 8 lanes at a time.
 void matmul_bt_cols(float* out, const float* x, const float* w, const float* bias, int64_t T,
                     int64_t C, int64_t N, int64_t n_begin, int64_t n_end);

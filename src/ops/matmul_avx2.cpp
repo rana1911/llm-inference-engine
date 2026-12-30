@@ -18,11 +18,8 @@
 namespace engine::ops::avx2 {
 namespace {
 
-// Same blocking as matmul_tiled_cols (Day 23): a 128 x 256 block of W stays in L2 and
-// is used by every group of 4 rows before moving on.
+// Rows of x handled together by the register blocks below.
 constexpr int64_t kRows = 4;
-constexpr int64_t kCols = 256;
-constexpr int64_t kDepth = 128;
 
 // A 4 x 16 block of out: 4 rows, 2 registers of 8 floats each. The 8 sums stay in
 // registers for the whole depth block, so each step of i costs 2 loads of W, 4 loads of x
@@ -99,8 +96,9 @@ inline float dot_finish(__m256 acc, const float* x, const float* w, int64_t i, i
 
 }  // namespace
 
-void matmul_cols(float* out, const float* x, const float* w, const float* bias, int64_t T,
-                 int64_t C, int64_t OC, int64_t o_begin, int64_t o_end) {
+void matmul_cols_tiles(float* out, const float* x, const float* w, const float* bias,
+                       int64_t T, int64_t C, int64_t OC, int64_t o_begin, int64_t o_end,
+                       int64_t tile_cols, int64_t tile_depth) {
     for (int64_t t = 0; t < T; ++t)
         for (int64_t o = o_begin; o < o_end; ++o) out[t * OC + o] = bias ? bias[o] : 0.0f;
 
@@ -111,10 +109,10 @@ void matmul_cols(float* out, const float* x, const float* w, const float* bias, 
         for (int64_t i = 0; i < C; ++i)
             axpy(out + t * OC + o_begin, w + i * OC + o_begin, x[t * C + i], o_end - o_begin);
 
-    for (int64_t o0 = o_begin; o0 < o_end; o0 += kCols) {
-        const int64_t o1 = std::min(o0 + kCols, o_end);
-        for (int64_t i0 = 0; i0 < C; i0 += kDepth) {
-            const int64_t i1 = std::min(i0 + kDepth, C);
+    for (int64_t o0 = o_begin; o0 < o_end; o0 += tile_cols) {
+        const int64_t o1 = std::min(o0 + tile_cols, o_end);
+        for (int64_t i0 = 0; i0 < C; i0 += tile_depth) {
+            const int64_t i1 = std::min(i0 + tile_depth, C);
             for (int64_t t = 0; t < T4; t += kRows) {
                 float* r = out + t * OC;
                 const float* xr = x + t * C;
@@ -125,6 +123,11 @@ void matmul_cols(float* out, const float* x, const float* w, const float* bias, 
             }
         }
     }
+}
+
+void matmul_cols(float* out, const float* x, const float* w, const float* bias, int64_t T,
+                 int64_t C, int64_t OC, int64_t o_begin, int64_t o_end) {
+    matmul_cols_tiles(out, x, w, bias, T, C, OC, o_begin, o_end, kTileCols, kTileDepth);
 }
 
 void matmul_bt_cols(float* out, const float* x, const float* w, const float* bias, int64_t T,
