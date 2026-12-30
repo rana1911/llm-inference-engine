@@ -132,7 +132,8 @@ FetchContent_Declare(benchmark
 FetchContent_MakeAvailable(benchmark)
 
 # Microbenchmarks of every op at GPT-2 shapes.
-add_executable(bench_ops bench/bench_ops.cpp)
+add_executable(bench_ops bench/bench_ops.cpp bench/peak_fma.cpp)
+set_source_files_properties(bench/peak_fma.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
 target_link_libraries(bench_ops PRIVATE engine benchmark::benchmark)
 
 # End to end: prefill time and tokens/s at several context lengths.
