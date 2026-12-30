@@ -181,6 +181,87 @@ TEST(MatmulTiled, WritesOnlyItsColumnRange) {
         }
 }
 
+// ---- AVX2 + FMA kernels (Day 24) ---------------------------------------------------------
+// FMA rounds once per multiply-add, so the AVX2 matmul can't equal the scalar loop bit for
+// bit. What it must equal exactly is the same sum done with std::fmaf: bias, then
+// fma(x[t,i], w[i,o], .) for i = 0, 1, 2, ... Every path in the kernel (4x16, 4x8 and 4x1
+// blocks, the single-row loop) follows that order, which is also what keeps the output the
+// same for any thread count. The shapes reach every path.
+
+TEST(MatmulAvx2, EqualsFmaReferenceOnEveryPath) {
+    for (const auto& [T, C, OC] : {std::tuple<int64_t, int64_t, int64_t>{1, 768, 2304},
+                                   {4, 128, 256}, {7, 300, 600}, {130, 33, 513},
+                                   {2, 50, 70}, {6, 20, 13}, {3, 1, 1}, {5, 3072, 768},
+                                   {9, 768, 3072}}) {
+        Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), b = Tensor::zeros({OC});
+        fill_random(x, 40);
+        fill_random(w, 41);
+        fill_random(b, 42);
+        const float* xp = x.data<float>();
+        const float* wp = w.data<float>();
+        for (const float* bias : std::initializer_list<const float*>{b.data<float>(), nullptr}) {
+            std::vector<float> ref(T * OC), out(T * OC, -1.0f);
+            for (int64_t t = 0; t < T; ++t)
+                for (int64_t o = 0; o < OC; ++o) {
+                    float s = bias ? bias[o] : 0.0f;
+                    for (int64_t i = 0; i < C; ++i) s = std::fmaf(xp[t * C + i], wp[i * OC + o], s);
+                    ref[t * OC + o] = s;
+                }
+            ops::avx2::matmul_cols(out.data(), xp, wp, bias, T, C, OC, 0, OC);
+            EXPECT_EQ(out, ref) << "T " << T << " C " << C << " OC " << OC
+                                << (bias ? " with bias" : " no bias");
+        }
+    }
+}
+
+TEST(MatmulAvx2, WritesOnlyItsColumnRange) {
+    // One thread's share, columns [5, 517) of 700, starting and ending off every block
+    // edge. T = 6: one group of 4 rows plus 2 single rows.
+    const int64_t T = 6, C = 200, OC = 700, b = 5, e = 517;
+    Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), bias = Tensor::zeros({OC});
+    fill_random(x, 43);
+    fill_random(w, 44);
+    fill_random(bias, 45);
+    std::vector<float> ref(T * OC), out(T * OC, -1.0f);
+    ops::avx2::matmul_cols(ref.data(), x.data<float>(), w.data<float>(), bias.data<float>(),
+                           T, C, OC, 0, OC);
+    ops::avx2::matmul_cols(out.data(), x.data<float>(), w.data<float>(), bias.data<float>(),
+                           T, C, OC, b, e);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t o = 0; o < OC; ++o) {
+            const float want = (o >= b && o < e) ? ref[t * OC + o] : -1.0f;
+            ASSERT_EQ(out[t * OC + o], want) << "t=" << t << " o=" << o;
+        }
+}
+
+TEST(MatmulBtAvx2, MatchesDoublePrecisionReference) {
+    // The dot products sum 8 lanes separately, so the order differs from the scalar loop;
+    // compare against double precision instead. C = 13 and 769 leave a scalar tail after
+    // the 8-wide part; N = 7 and 9 leave rows after the groups of 4; the range [1, N - 1)
+    // checks that only those outputs are written.
+    for (const auto& [T, C, N] : {std::tuple<int64_t, int64_t, int64_t>{1, 768, 50},
+                                  {3, 13, 7}, {2, 769, 9}, {4, 1, 6}, {1, 8, 4}}) {
+        Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({N, C}), b = Tensor::zeros({N});
+        fill_random(x, 46);
+        fill_random(w, 47);
+        fill_random(b, 48);
+        std::vector<float> out(T * N, -1.0f);
+        ops::avx2::matmul_bt_cols(out.data(), x.data<float>(), w.data<float>(), b.data<float>(),
+                                  T, C, N, 1, N - 1);
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t n = 0; n < N; ++n) {
+                if (n < 1 || n >= N - 1) {
+                    ASSERT_EQ(out[t * N + n], -1.0f) << "wrote outside its range, n=" << n;
+                    continue;
+                }
+                double ref = b.at(n);
+                for (int64_t i = 0; i < C; ++i) ref += double(x.at(t, i)) * w.at(n, i);
+                EXPECT_NEAR(out[t * N + n], ref, 1e-4) << "T " << T << " C " << C
+                                                       << " t=" << t << " n=" << n;
+            }
+    }
+}
+
 TEST(Matmul, RejectsWrongShapes) {
     Tensor x = Tensor::zeros({2, 3}), w = Tensor::zeros({4, 5}), out = Tensor::zeros({2, 5});
     EXPECT_THROW(ops::matmul(out, x, w, nullptr), std::invalid_argument);  // 3 != 4
