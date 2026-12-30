@@ -12,14 +12,16 @@
 //              where the token-embedding table wte[vocab, C] is reused as the
 //              output layer, so each output is a dot product with one row of wte.
 //
-// Header-only: these are short loops that run millions of times, and keeping
-// them in the header lets the compiler inline them into the caller.
+// The scalar kernels are header-only, so the compiler can inline them into the caller.
+// The AVX2 ones are in matmul_avx2.cpp, the one file built with -mavx2 -mfma.
 //
-// Two kernels for the [in, out] layout:
+// Kernels for the [in, out] layout:
 //   matmul_cols        the naive loop (week 1), kept as the reference and for benchmarks
-//   matmul_tiled_cols  cache-blocked (Day 23); matmul() uses this one
-// Both add the products for each output in the same order, so they give bit-identical
-// results. No SIMD intrinsics yet (Day 24).
+//   matmul_tiled_cols  cache-blocked (Day 23), bit-identical to matmul_cols
+//   avx2::matmul_cols  cache-blocked + AVX2/FMA (Day 24, matmul_avx2.h); matmul() uses it
+// and for the transposed layout, matmul_bt_cols (scalar) and avx2::matmul_bt_cols, which
+// matmul_bt() uses. FMA rounds once per multiply-add instead of twice, so the AVX2
+// results differ from the scalar ones in the last bits.
 
 #include <algorithm>
 #include <cstdint>
@@ -27,6 +29,7 @@
 #include <string>
 
 #include "core/tensor.h"
+#include "ops/matmul_avx2.h"
 #include "runtime/thread_pool.h"
 
 namespace engine::ops {
@@ -139,9 +142,9 @@ inline void matmul_tiled_cols(float* out, const float* x, const float* w, const 
 // to the single-threaded one.
 inline void matmul(float* out, const float* x, const float* w, const float* bias,
                    int64_t T, int64_t C, int64_t OC, ThreadPool* pool = nullptr) {
-    if (!pool) return matmul_tiled_cols(out, x, w, bias, T, C, OC, 0, OC);
+    if (!pool) return avx2::matmul_cols(out, x, w, bias, T, C, OC, 0, OC);
     pool->parallel_for(OC, [&](int64_t b, int64_t e) {
-        matmul_tiled_cols(out, x, w, bias, T, C, OC, b, e);
+        avx2::matmul_cols(out, x, w, bias, T, C, OC, b, e);
     });
 }
 
@@ -165,9 +168,9 @@ inline void matmul_bt_cols(float* out, const float* x, const float* w, const flo
 // With a pool, the N outputs (the vocabulary, for the logits) are split across threads.
 inline void matmul_bt(float* out, const float* x, const float* w, const float* bias,
                       int64_t T, int64_t C, int64_t N, ThreadPool* pool = nullptr) {
-    if (!pool) return matmul_bt_cols(out, x, w, bias, T, C, N, 0, N);
+    if (!pool) return avx2::matmul_bt_cols(out, x, w, bias, T, C, N, 0, N);
     pool->parallel_for(N, [&](int64_t b, int64_t e) {
-        matmul_bt_cols(out, x, w, bias, T, C, N, b, e);
+        avx2::matmul_bt_cols(out, x, w, bias, T, C, N, b, e);
     });
 }
 
