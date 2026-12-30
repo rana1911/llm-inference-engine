@@ -105,6 +105,29 @@ void BM_MatmulNaive_AttnProj(benchmark::State& s) { run_matmul(s, kC, kC, Kernel
 void BM_MatmulNaive_MlpUp(benchmark::State& s) { run_matmul(s, kC, kHidden, Kernel::Naive); }
 void BM_MatmulNaive_MlpDown(benchmark::State& s) { run_matmul(s, kHidden, kC, Kernel::Naive); }
 
+// ---- tile sweep (Day 25) ----------------------------------------------------------
+// The AVX2 matmul at T = 128 with different blocks of W: tile_depth rows x tile_cols
+// columns. The fastest settings go into kTileCols / kTileDepth in matmul_avx2.h.
+// Run it alone (bench_ops --benchmark_filter=TileSweep); it has 100 cases.
+void BM_TileSweep(benchmark::State& state) {
+    static constexpr struct { const char* name; int64_t C, OC; } kShapes[] = {
+        {"QKV", kC, 3 * kC}, {"AttnProj", kC, kC}, {"MlpUp", kC, kHidden}, {"MlpDown", kHidden, kC}};
+    const auto& sh = kShapes[state.range(0)];
+    const int64_t T = 128, tile_cols = state.range(1), tile_depth = state.range(2);
+    const auto x = random_vec(T * sh.C, 1);
+    const auto w = random_vec(sh.C * sh.OC, 2);
+    const auto b = random_vec(sh.OC, 3);
+    std::vector<float> out(T * sh.OC);
+    for (auto _ : state) {
+        avx2::matmul_cols_tiles(out.data(), x.data(), w.data(), b.data(), T, sh.C, sh.OC, 0,
+                                sh.OC, tile_cols, tile_depth);
+        benchmark::DoNotOptimize(out.data());
+        benchmark::ClobberMemory();
+    }
+    state.SetLabel(sh.name);
+    set_flops(state, 2.0 * T * sh.C * sh.OC);
+}
+
 // ---- matmul_bt: the final logits against the tied embedding table ---------------
 
 // scalar = true runs the pre-AVX2 dot-product loop, for comparison (Day 24).
@@ -214,6 +237,10 @@ BENCHMARK(BM_MatmulNaive_QKV)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_AttnProj)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_MlpUp)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulNaive_MlpDown)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
+BENCHMARK(BM_TileSweep)
+    ->ArgNames({"shape", "cols", "depth"})
+    ->ArgsProduct({{0, 1, 2, 3}, {64, 128, 256, 512, 1024}, {64, 128, 256, 512, 768}})
+    ->Unit(benchmark::kMicrosecond);
 BENCHMARK(BM_MatmulBt_Logits)->Arg(1)->Unit(benchmark::kMillisecond);
 BENCHMARK(BM_MatmulBtScalar_Logits)->Arg(1)->Unit(benchmark::kMillisecond);
 BENCHMARK(BM_LayerNorm)->Arg(1)->Arg(128)->Unit(benchmark::kMicrosecond);
