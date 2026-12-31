@@ -43,7 +43,8 @@ add_library(engine
   src/generate/sampler.cpp
   src/generate/generator.cpp
   src/runtime/thread_pool.cpp
-  src/ops/matmul_avx2.cpp)
+  src/ops/matmul_avx2.cpp
+  src/quant/quantize.cpp)
 target_include_directories(engine PUBLIC src)
 # Only the AVX2 kernels get AVX2 and FMA (Day 24); everything else keeps plain float math.
 set_source_files_properties(src/ops/matmul_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
