@@ -202,6 +202,57 @@ so memory, not arithmetic, sets their speed.
 LayerNorm (0.9 µs per token), GELU (20 µs per token) and the logits softmax (171 µs)
 are under 1 ms per token in total, so they are not tracked here.
 
+## Day 25: peak, block sizes and huge pages
+
+Measured on Dec 31 at commit 2b33cee (raw output in `bench/raw/day25_sweep.txt` and
+`bench/raw/day25_hugepages.txt`).
+
+**Peak.** `BM_PeakFma` (10 independent chains of AVX2 FMAs on registers) reaches
+**115 GFLOP/s on one core**. At 32 FLOP per cycle (2 FMA units x 8 floats x 2) that means
+the core ran at about 3.6 GHz.
+
+**Packing.** Rows of W are 3-12 KB apart, so a 16-column strip of a block read in place
+falls into the same few L1 cache sets and evicts itself. Since 8dfda99 each block is
+copied once into contiguous 16-column panels and then reused by every group of 4 rows.
+With the same 256 x 128 blocks the prompt matmuls (T = 128) now reach **85-92 GFLOP/s,
+74-80% of the measured peak**, against 51-76 GFLOP/s at `opt-4-avx2` the day before:
+QKV 8.91 → 5.35 ms, attention proj 2.37 → 1.64 ms, MLP up 9.48 → 6.66 ms, MLP down
+7.96 → 6.57 ms (different days, so these include day-to-day variation).
+
+**Block sizes.** `BM_TileSweep` ran 5 column widths x 5 depths on the four shapes at
+T = 128 (GFLOP/s for QKV / attention proj / MLP up / MLP down):
+
+| Block (cols x depth) | QKV | Attn proj | MLP up | MLP down | Total time (ms) |
+|---|---|---|---|---|---|
+| 512 x 128 (fastest) | 90.9 | 93.4 | 91.8 | 90.6 | 19.8 |
+| 64 x 128 | 93.0 | 93.1 | 89.2 | 89.9 | 20.0 |
+| 512 x 64 | 87.4 | 89.9 | 89.9 | 93.0 | 20.1 |
+| **256 x 128 (current)** | 84.8 | 92.2 | 90.7 | 91.9 | 20.2 |
+| 1024 x 512 (slowest) | 68.7 | 72.9 | 64.3 | 76.3 | 26.0 |
+
+Depth 64-128 is clearly best; deeper blocks (512, 768) lose 10-25% because a block no
+longer fits in L2 next to the packed panels and the output rows. Among the good settings
+column width hardly matters: the fastest is 2% faster than the current 256 x 128, which
+is less than the run-to-run variation (3-5%), so the block size stays 256 x 128.
+
+**Huge pages.** `hugepages` reads one decode step's weights (12 layers x 4 matmuls at
+T = 1, then the logits; 494 MB) with 8 threads, 200 steps per run, two rounds:
+
+| Pages | Backed by 2 MB pages | p50 (ms) | p99 (ms) |
+|---|---|---|---|
+| 4 KB | 0 MB | 21.47 | 26.92 |
+| 2 MB | 470 MB | 21.01 | 26.97 |
+| 4 KB | 0 MB | 22.46 | 35.46 |
+| 2 MB | 470 MB | 25.27 | 34.62 |
+
+No measurable difference: the gap between the two rounds is larger than the gap between
+4 KB and 2 MB pages. The weights are read front to back, so the hardware prefetcher and
+the page-walk caches already hide most TLB misses, and under WSL2 the hypervisor maps the
+guest's memory in its own pages as well. The real decode step (21.5 ms at
+`opt-4-avx2`) takes the same time as these reads alone, which confirms that decoding is
+the cost of streaming the weights from RAM. TLB-miss counts
+(`perf stat -e dTLB-load-misses`) wait for a native Linux run.
+
 ## How to reproduce a stage
 
 ```bash
