@@ -94,6 +94,11 @@ target_link_libraries(dump_logits PRIVATE engine)
 
 # Tokenizer tests (Days 10-11). The GPT-2 vocabulary tests need vocab.json, merges.txt
 # and tokenizer_reference.json (python tools/dump_tokenizer_reference.py models/gpt2).
+add_executable(test_quantize tests/test_quantize.cpp)
+target_link_libraries(test_quantize PRIVATE engine GTest::gtest_main)
+target_compile_definitions(test_quantize PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+add_test(NAME quantize COMMAND test_quantize)
+
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE engine GTest::gtest_main)
 target_compile_definitions(test_tokenizer PRIVATE ENGINE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
