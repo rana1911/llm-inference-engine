@@ -1,0 +1,7 @@
+494 MB of weights, 8 threads, 200 tokens per run
+
+pages           huge (MB)   p50 (ms)   p99 (ms)
+4 KB                    0      21.47      26.92
+2 MB                  470      21.01      26.97
+4 KB                    0      22.46      35.46
+2 MB                  470      25.27      34.62
