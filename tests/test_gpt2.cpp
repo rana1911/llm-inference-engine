@@ -850,5 +850,5 @@ TEST_F(Gpt2VsPyTorch, Int8KeepsPyTorchsPrediction) {
                     static_cast<long long>(theirs[k]), p[theirs[k]],
                     static_cast<long long>(ours[k]), q[ours[k]]);
     EXPECT_EQ(ours[0], theirs[0]);
-    EXPECT_LT(kl, 0.05);
+    EXPECT_LT(kl, 0.01);
 }

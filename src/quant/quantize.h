@@ -7,8 +7,8 @@
 //     q     = round(w / scale), in [-127, 127]
 //
 // Symmetric: zero maps to q = 0 and the range is the same on both sides, so there's no
-// zero point to add back. Per channel: each output column (or row) gets its own scale, so
-// one channel with large weights doesn't cost precision in the others. -128 is never used,
+// zero point to add back. Per channel: each column (or row) gets its own scale, so one
+// channel with large weights doesn't cost precision in the others. -128 is never used,
 // which keeps the range symmetric.
 //
 // Every value is off by at most scale / 2 after dequantizing. The bytes to read drop to a
@@ -21,8 +21,9 @@ namespace engine::quant {
 
 // Which way the output channels run.
 enum class Axis {
-    Columns,  // [in, out] weights, like GPT-2's four per-layer matmuls: a scale per column
-    Rows,     // [out, in] weights, like wte used for the logits: a scale per row
+    Columns,  // a scale per column: GPT-2's four per-layer matmuls ([in, out], so one per
+              // output), and wte for the logits (one per hidden dimension, Day 27)
+    Rows,     // a scale per row: one per output channel of an [out, in] matrix
 };
 
 struct Int8Matrix {

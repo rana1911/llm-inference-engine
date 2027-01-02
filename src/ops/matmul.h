@@ -176,9 +176,9 @@ inline void matmul_bt(float* out, const float* x, const float* w, const float* b
     });
 }
 
-// The same two with int8 weights (Day 27): w is [C, OC] with a scale per column for
-// matmul_int8, [N, C] with a scale per row for matmul_bt_int8 (quant::quantize with
-// Axis::Columns and Axis::Rows). Results equal matmul / matmul_bt on dequantize(w).
+// The same two with int8 weights (Day 27): w is [C, OC] for matmul_int8 and [N, C] for
+// matmul_bt_int8, both quantized with a scale per column (quant::Axis::Columns). Results
+// equal matmul / matmul_bt on dequantize(w).
 inline void matmul_int8(float* out, const float* x, const quant::Int8Matrix& w,
                         const float* bias, int64_t T, ThreadPool* pool = nullptr) {
     const int64_t C = w.rows, OC = w.cols;

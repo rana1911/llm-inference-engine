@@ -67,10 +67,10 @@ inline void axpy(float* out, const int8_t* q, const float* scale, float xv, int6
 }
 
 // One dot product's end: the lanes summed, then the last C % 8 elements.
-inline float dot_finish(__m256 acc, const float* x, const int8_t* q, float scale, int64_t i,
-                        int64_t C) {
+inline float dot_finish(__m256 acc, const float* x, const int8_t* q, const float* scale,
+                        int64_t i, int64_t C) {
     float s = avx2::hsum(acc);
-    for (; i < C; ++i) s = std::fmaf(x[i], dequant1(q[i], scale), s);
+    for (; i < C; ++i) s = std::fmaf(x[i], dequant1(q[i], scale[i]), s);
     return s;
 }
 
@@ -133,28 +133,27 @@ void matmul_bt_cols(float* out, const float* x, const int8_t* q, const float* sc
         int64_t n = n_begin;
         for (; n + 4 <= n_end; n += 4) {  // 4 rows of W per pass, as in the float kernel
             const int8_t* q0 = q + n * C;
-            const __m256 s0 = _mm256_set1_ps(scale[n]), s1 = _mm256_set1_ps(scale[n + 1]),
-                         s2 = _mm256_set1_ps(scale[n + 2]), s3 = _mm256_set1_ps(scale[n + 3]);
             __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
             for (int64_t i = 0; i < C8; i += 8) {
                 const __m256 xv = _mm256_loadu_ps(xr + i);
-                a0 = _mm256_fmadd_ps(xv, dequant8(q0 + i, s0), a0);
-                a1 = _mm256_fmadd_ps(xv, dequant8(q0 + C + i, s1), a1);
-                a2 = _mm256_fmadd_ps(xv, dequant8(q0 + 2 * C + i, s2), a2);
-                a3 = _mm256_fmadd_ps(xv, dequant8(q0 + 3 * C + i, s3), a3);
+                const __m256 s = _mm256_loadu_ps(scale + i);  // the same 8 scales for every row
+                a0 = _mm256_fmadd_ps(xv, dequant8(q0 + i, s), a0);
+                a1 = _mm256_fmadd_ps(xv, dequant8(q0 + C + i, s), a1);
+                a2 = _mm256_fmadd_ps(xv, dequant8(q0 + 2 * C + i, s), a2);
+                a3 = _mm256_fmadd_ps(xv, dequant8(q0 + 3 * C + i, s), a3);
             }
             const __m256 acc[4] = {a0, a1, a2, a3};
             for (int k = 0; k < 4; ++k)
-                out[t * N + n + k] = dot_finish(acc[k], xr, q0 + k * C, scale[n + k], C8, C) +
+                out[t * N + n + k] = dot_finish(acc[k], xr, q0 + k * C, scale, C8, C) +
                                      (bias ? bias[n + k] : 0.0f);
         }
         for (; n < n_end; ++n) {
             const int8_t* qr = q + n * C;
-            const __m256 s = _mm256_set1_ps(scale[n]);
             __m256 a = _mm256_setzero_ps();
             for (int64_t i = 0; i < C8; i += 8)
-                a = _mm256_fmadd_ps(_mm256_loadu_ps(xr + i), dequant8(qr + i, s), a);
-            out[t * N + n] = dot_finish(a, xr, qr, scale[n], C8, C) + (bias ? bias[n] : 0.0f);
+                a = _mm256_fmadd_ps(_mm256_loadu_ps(xr + i),
+                                    dequant8(qr + i, _mm256_loadu_ps(scale + i)), a);
+            out[t * N + n] = dot_finish(a, xr, qr, scale, C8, C) + (bias ? bias[n] : 0.0f);
         }
     }
 }

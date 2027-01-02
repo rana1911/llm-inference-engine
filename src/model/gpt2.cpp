@@ -138,7 +138,10 @@ void Gpt2::quantize_int8() {
                      quant::quantize(w.attn_proj_w, C, C, Axis::Columns),
                      quant::quantize(w.c_fc_w, C, H, Axis::Columns),
                      quant::quantize(w.mlp_proj_w, H, C, Axis::Columns)});
-    q_lm_head_ = quant::quantize(lm_head_, V, C, Axis::Rows);
+    // A scale per hidden dimension (column), not per vocabulary row: a few of GPT-2's 768
+    // hidden dimensions are outliers in wte, and with one scale per row they made every
+    // other weight of the row coarse (KL to fp32 0.21 on the test prompt; 0.002 this way).
+    q_lm_head_ = quant::quantize(lm_head_, V, C, Axis::Columns);
     q_layers_ = std::move(q);  // last: is_int8() turns true only once everything is ready
 }
 

@@ -21,7 +21,9 @@ void matmul_cols(float* out, const float* x, const int8_t* q, const float* scale
                  const float* bias, int64_t T, int64_t C, int64_t OC, int64_t o_begin,
                  int64_t o_end);
 
-// out[T, N] = x[T, C] @ (q[N, C] * scale[N])^T + bias. scale: one per row.
+// out[T, N] = x[T, C] @ (q[N, C] * scale[C])^T + bias. scale: one per COLUMN (per input
+// feature), not per row: for GPT-2's output layer (wte) that gives each hidden dimension
+// its own scale, so the few outlier dimensions don't make every other weight coarse.
 void matmul_bt_cols(float* out, const float* x, const int8_t* q, const float* scale,
                     const float* bias, int64_t T, int64_t C, int64_t N, int64_t n_begin,
                     int64_t n_end);

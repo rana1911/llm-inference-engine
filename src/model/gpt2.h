@@ -67,8 +67,8 @@ public:
     // for any number of threads.
     void set_thread_pool(ThreadPool* pool) { pool_ = pool; }
 
-    // Store the matmul weights as int8 from now on (Day 27): the 4 per layer and the
-    // output layer, each with a scale per output channel. Decoding reads every weight once
+    // Store the matmul weights as int8 from now on (Day 27): the 4 per layer, with a scale
+    // per output column, and the output layer, with a scale per hidden dimension. Decoding reads every weight once
     // per token, so it then reads about 124 MB instead of 494 MB. Embeddings, biases and
     // LayerNorm stay float. Takes about a second; call it once, before generating.
     void quantize_int8();

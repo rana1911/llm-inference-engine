@@ -316,7 +316,7 @@ TEST(MatmulBtInt8, EqualsFloatKernelOnDequantizedWeights) {
         fill_random(x, 55);
         fill_random(w, 56);
         fill_random(b, 57);
-        const quant::Int8Matrix q = quant::quantize(w.data<float>(), N, C, quant::Axis::Rows);
+        const quant::Int8Matrix q = quant::quantize(w.data<float>(), N, C, quant::Axis::Columns);
         const std::vector<float> wd = quant::dequantize(q);
         std::vector<float> ref(T * N, -1.0f), out(T * N, -1.0f);
         ops::avx2::matmul_bt_cols(ref.data(), x.data<float>(), wd.data(), b.data<float>(), T, C,
@@ -334,7 +334,7 @@ TEST(MatmulInt8, ThreadsGiveBitIdenticalResults) {
     fill_random(w, 59);
     fill_random(wt, 60);
     const quant::Int8Matrix q = quant::quantize(w.data<float>(), C, OC, quant::Axis::Columns);
-    const quant::Int8Matrix qt = quant::quantize(wt.data<float>(), N, C, quant::Axis::Rows);
+    const quant::Int8Matrix qt = quant::quantize(wt.data<float>(), N, C, quant::Axis::Columns);
     std::vector<float> ref(T * OC), ref_bt(T * N);
     ops::matmul_int8(ref.data(), x.data<float>(), q, nullptr, T);
     ops::matmul_bt_int8(ref_bt.data(), x.data<float>(), qt, nullptr, T);
