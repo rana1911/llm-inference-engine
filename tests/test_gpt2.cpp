@@ -575,6 +575,47 @@ TEST_F(TinyGpt2, ThreadsGiveBitIdenticalLogits) {
     }
 }
 
+// ---- int8 weights (Day 27) ---------------------------------------------------------------
+
+TEST_F(TinyGpt2, Int8StaysCloseToFloat) {
+    Gpt2 f(dir_.string()), q(dir_.string());
+    q.quantize_int8();
+    EXPECT_FALSE(f.is_int8());
+    EXPECT_TRUE(q.is_int8());
+    const auto tok = tokens(16, 9);
+    std::vector<float> lf(16 * d_.V), lq(16 * d_.V);
+    RunState sf = f.make_run_state(), sq = q.make_run_state();
+    f.forward(tok, sf, lf);
+    q.forward(tok, sq, lq);
+    EXPECT_NE(lq, lf) << "int8 must actually be used";
+    double err = 0, size = 0;  // relative RMS difference of the logits
+    for (size_t i = 0; i < lf.size(); ++i) {
+        err += double(lq[i] - lf[i]) * (lq[i] - lf[i]);
+        size += double(lf[i]) * lf[i];
+    }
+    EXPECT_LT(std::sqrt(err / size), 0.05);
+}
+
+TEST_F(TinyGpt2, Int8KvCacheAndThreadsGiveBitIdenticalLogits) {
+    Gpt2 m(dir_.string());
+    m.quantize_int8();
+    const auto tok = tokens(16, 7);
+    std::vector<float> ref(16 * d_.V);
+    {
+        RunState s = m.make_run_state();
+        m.forward(tok, s, ref);
+    }
+    EXPECT_EQ(forward_in_chunks(m, tok, std::vector<int64_t>(16, 1), d_.V), ref) << "cache";
+    for (int threads : {2, 3, 8}) {
+        ThreadPool pool(threads);
+        m.set_thread_pool(&pool);
+        std::vector<int64_t> chunks = {5};
+        chunks.resize(12, 1);
+        EXPECT_EQ(forward_in_chunks(m, tok, chunks, d_.V), ref) << threads << " threads";
+        m.set_thread_pool(nullptr);
+    }
+}
+
 TEST_F(TinyGpt2, LoadErrorsNameTheProblem) {
     auto error_for = [&](Weights w, json cfg = json::object()) {
         const fs::path dir2 = dir_.string() + "_broken";
@@ -764,4 +805,34 @@ TEST_F(Gpt2VsPyTorch, LastPositionLogitsMatch) {
     const Tensor& ref = ref_->get("logits");
     Compare c = compare(logits.data(), ref.span<float>().subspan((T - 1) * V, V));
     EXPECT_EQ(c.bad, 0) << "max error " << c.max_abs;
+}
+
+TEST_F(Gpt2VsPyTorch, Int8LastPositionKeepsPyTorchsTopTokens) {
+    // int8 weights can't match PyTorch's fp32 logits to 1e-3, but the prediction must stay:
+    // the same most likely next token, and the 5 most likely mostly the same.
+    Gpt2 m(dir_);
+    m.quantize_int8();
+    const auto tok = tokens();
+    const int64_t T = static_cast<int64_t>(tok.size()), V = m.config().vocab_size;
+    RunState s = m.make_run_state(T);
+    std::vector<float> logits(V);
+    m.forward(tok, s, logits);
+    const auto ref = ref_->get("logits").span<float>().subspan((T - 1) * V, V);
+    auto top5 = [V](const auto& l) {
+        std::vector<int64_t> idx(V);
+        for (int64_t i = 0; i < V; ++i) idx[i] = i;
+        std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
+                          [&](int64_t a, int64_t b) { return l[a] > l[b]; });
+        idx.resize(5);
+        return idx;
+    };
+    const auto ours = top5(logits), theirs = top5(ref);
+    EXPECT_EQ(ours[0], theirs[0]);
+    int shared = 0;
+    for (int64_t a : ours) shared += static_cast<int>(std::count(theirs.begin(), theirs.end(), a));
+    EXPECT_GE(shared, 4);
+    double max_err = 0;
+    for (int64_t i = 0; i < V; ++i) max_err = std::max(max_err, double(std::fabs(logits[i] - ref[i])));
+    std::printf("      int8 vs PyTorch fp32: max logit error %.3f, top-5 shared %d/5\n", max_err,
+                shared);
 }

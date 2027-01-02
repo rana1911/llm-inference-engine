@@ -27,6 +27,7 @@
 #include "ops/activations.h"
 #include "ops/attention.h"
 #include "ops/matmul.h"
+#include "quant/quantize.h"
 #include "ops/norm.h"
 #include "ops/softmax.h"
 #include "runtime/thread_pool.h"
@@ -259,6 +260,91 @@ TEST(MatmulBtAvx2, MatchesDoublePrecisionReference) {
                 EXPECT_NEAR(out[t * N + n], ref, 1e-4) << "T " << T << " C " << C
                                                        << " t=" << t << " n=" << n;
             }
+    }
+}
+
+// ---- int8 weights (Day 27) ---------------------------------------------------------------
+// The int8 kernels turn each weight back into q * scale in registers and then do exactly
+// what the float AVX2 kernels do, so on the dequantized weights they must match those
+// kernels bit for bit, on every path (4x16 / 4x8 / 4x1 blocks, single rows, dot-product
+// tails). Everything already tested about the float kernels then holds for int8 too.
+
+TEST(MatmulInt8, EqualsFloatKernelOnDequantizedWeights) {
+    for (const auto& [T, C, OC] : {std::tuple<int64_t, int64_t, int64_t>{1, 768, 2304},
+                                   {4, 128, 256}, {7, 300, 600}, {130, 33, 513},
+                                   {2, 50, 70}, {6, 20, 13}, {3, 1, 1}, {5, 3072, 768}}) {
+        Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), b = Tensor::zeros({OC});
+        fill_random(x, 50);
+        fill_random(w, 51);
+        fill_random(b, 52);
+        const quant::Int8Matrix q = quant::quantize(w.data<float>(), C, OC, quant::Axis::Columns);
+        const std::vector<float> wd = quant::dequantize(q);
+        for (const float* bias : std::initializer_list<const float*>{b.data<float>(), nullptr}) {
+            std::vector<float> ref(T * OC), out(T * OC, -1.0f);
+            ops::avx2::matmul_cols(ref.data(), x.data<float>(), wd.data(), bias, T, C, OC, 0, OC);
+            ops::matmul_int8(out.data(), x.data<float>(), q, bias, T);
+            EXPECT_EQ(out, ref) << "T " << T << " C " << C << " OC " << OC
+                                << (bias ? " with bias" : " no bias");
+        }
+    }
+}
+
+TEST(MatmulInt8, WritesOnlyItsColumnRange) {
+    const int64_t T = 6, C = 200, OC = 700, b = 5, e = 517;
+    Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC});
+    fill_random(x, 53);
+    fill_random(w, 54);
+    const quant::Int8Matrix q = quant::quantize(w.data<float>(), C, OC, quant::Axis::Columns);
+    std::vector<float> ref(T * OC), out(T * OC, -1.0f);
+    ops::int8::matmul_cols(ref.data(), x.data<float>(), q.q.data(), q.scale.data(), nullptr, T,
+                           C, OC, 0, OC);
+    ops::int8::matmul_cols(out.data(), x.data<float>(), q.q.data(), q.scale.data(), nullptr, T,
+                           C, OC, b, e);
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t o = 0; o < OC; ++o) {
+            const float want = (o >= b && o < e) ? ref[t * OC + o] : -1.0f;
+            ASSERT_EQ(out[t * OC + o], want) << "t=" << t << " o=" << o;
+        }
+}
+
+TEST(MatmulBtInt8, EqualsFloatKernelOnDequantizedWeights) {
+    // C = 13 and 769 leave a tail after the 8-wide part; N = 7 and 9 leave rows after the
+    // groups of 4; the range [1, N - 1) must be the only part written.
+    for (const auto& [T, C, N] : {std::tuple<int64_t, int64_t, int64_t>{1, 768, 50},
+                                  {3, 13, 7}, {2, 769, 9}, {4, 1, 6}, {1, 8, 4}}) {
+        Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({N, C}), b = Tensor::zeros({N});
+        fill_random(x, 55);
+        fill_random(w, 56);
+        fill_random(b, 57);
+        const quant::Int8Matrix q = quant::quantize(w.data<float>(), N, C, quant::Axis::Rows);
+        const std::vector<float> wd = quant::dequantize(q);
+        std::vector<float> ref(T * N, -1.0f), out(T * N, -1.0f);
+        ops::avx2::matmul_bt_cols(ref.data(), x.data<float>(), wd.data(), b.data<float>(), T, C,
+                                  N, 1, N - 1);
+        ops::int8::matmul_bt_cols(out.data(), x.data<float>(), q.q.data(), q.scale.data(),
+                                  b.data<float>(), T, C, N, 1, N - 1);
+        EXPECT_EQ(out, ref) << "T " << T << " C " << C << " N " << N;
+    }
+}
+
+TEST(MatmulInt8, ThreadsGiveBitIdenticalResults) {
+    const int64_t T = 9, C = 200, OC = 600, N = 37;
+    Tensor x = Tensor::zeros({T, C}), w = Tensor::zeros({C, OC}), wt = Tensor::zeros({N, C});
+    fill_random(x, 58);
+    fill_random(w, 59);
+    fill_random(wt, 60);
+    const quant::Int8Matrix q = quant::quantize(w.data<float>(), C, OC, quant::Axis::Columns);
+    const quant::Int8Matrix qt = quant::quantize(wt.data<float>(), N, C, quant::Axis::Rows);
+    std::vector<float> ref(T * OC), ref_bt(T * N);
+    ops::matmul_int8(ref.data(), x.data<float>(), q, nullptr, T);
+    ops::matmul_bt_int8(ref_bt.data(), x.data<float>(), qt, nullptr, T);
+    for (int threads : {2, 3, 8}) {
+        ThreadPool pool(threads);
+        std::vector<float> out(T * OC), out_bt(T * N);
+        ops::matmul_int8(out.data(), x.data<float>(), q, nullptr, T, &pool);
+        ops::matmul_bt_int8(out_bt.data(), x.data<float>(), qt, nullptr, T, &pool);
+        EXPECT_EQ(out, ref) << threads << " threads";
+        EXPECT_EQ(out_bt, ref_bt) << threads << " threads";
     }
 }
 

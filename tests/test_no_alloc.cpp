@@ -388,3 +388,16 @@ TEST(RealGpt2NoAlloc, TwentyTokensGreedyAndSampled) {
     expect_no_allocations_after_first_token(
         counts_per_token(model, tok, prompt, 20, {0.8f, 40, 42}, true));
 }
+
+TEST(RealGpt2NoAlloc, Int8TwentyTokensGreedy) {
+    const std::string dir = gpt2_dir();
+    if (!fs::exists(fs::path(dir) / "model.safetensors") ||
+        !fs::exists(fs::path(dir) / "vocab.json"))
+        GTEST_SKIP() << "no GPT-2 in " << dir << " (run: python tools/dump_reference.py)";
+    Gpt2 model(dir);
+    model.quantize_int8();
+    const BpeTokenizer tok = BpeTokenizer::from_dir(dir);
+    const std::vector<int32_t> prompt = tok.encode("The meaning of life is");
+    expect_no_allocations_after_first_token(
+        counts_per_token(model, tok, prompt, 20, {0.0f, 0, 0}, true));
+}
