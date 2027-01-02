@@ -1,0 +1,21 @@
+model    gpt2: 12 layers, dim 768, 12 heads, vocab 50257, context 1024
+cpu      12th Gen Intel(R) Core(TM) i7-12650H (16 hardware threads)
+load     358 ms (config, weights, tokenizer, int8 quantization)
+weights  int8 matmuls, one scale per output channel
+method   prompt of L tokens, then 4+1 greedy tokens; median of 5 runs; KV cache on
+
+ threads  context   prefill (ms)  decode (ms/tok)   decode tok/s
+       1       32           82.4             14.9          67.27
+       1      128          314.0             12.8          78.19
+       1      512         1773.0             23.1          43.37
+       8       32           41.8             17.8          56.32
+       8      128          115.9             14.9          67.28
+       8      512          576.0             21.6          46.20
+
+For bench/results.md (stage | commit | threads | context | prefill ms | decode ms/tok | tok/s):
+| opt-?  | <commit> | 1 | 32 | 82.4 | 14.9 | 67.27 |
+| opt-?  | <commit> | 1 | 128 | 314.0 | 12.8 | 78.19 |
+| opt-?  | <commit> | 1 | 512 | 1773.0 | 23.1 | 43.37 |
+| opt-?  | <commit> | 8 | 32 | 41.8 | 17.8 | 56.32 |
+| opt-?  | <commit> | 8 | 128 | 115.9 | 14.9 | 67.28 |
+| opt-?  | <commit> | 8 | 512 | 576.0 | 21.6 | 46.20 |
