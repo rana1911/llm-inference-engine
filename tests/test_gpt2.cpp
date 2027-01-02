@@ -807,9 +807,11 @@ TEST_F(Gpt2VsPyTorch, LastPositionLogitsMatch) {
     EXPECT_EQ(c.bad, 0) << "max error " << c.max_abs;
 }
 
-TEST_F(Gpt2VsPyTorch, Int8LastPositionKeepsPyTorchsTopTokens) {
-    // int8 weights can't match PyTorch's fp32 logits to 1e-3, but the prediction must stay:
-    // the same most likely next token, and the 5 most likely mostly the same.
+TEST_F(Gpt2VsPyTorch, Int8KeepsPyTorchsPrediction) {
+    // int8 weights can't match PyTorch's fp32 logits to 1e-3, and tokens with nearly equal
+    // probabilities (ranks 4-6, say) can swap places. What must hold: the same most likely
+    // next token, and nearly the same probabilities. The KL divergence KL(p || q) measures
+    // how far int8's probabilities q are from PyTorch's p (0 = identical).
     Gpt2 m(dir_);
     m.quantize_int8();
     const auto tok = tokens();
@@ -818,21 +820,35 @@ TEST_F(Gpt2VsPyTorch, Int8LastPositionKeepsPyTorchsTopTokens) {
     std::vector<float> logits(V);
     m.forward(tok, s, logits);
     const auto ref = ref_->get("logits").span<float>().subspan((T - 1) * V, V);
-    auto top5 = [V](const auto& l) {
+
+    auto softmax = [V](const auto& l) {
+        double mx = l[0];
+        for (int64_t i = 1; i < V; ++i) mx = std::max(mx, double(l[i]));
+        std::vector<double> p(V);
+        double sum = 0;
+        for (int64_t i = 0; i < V; ++i) sum += p[i] = std::exp(double(l[i]) - mx);
+        for (double& v : p) v /= sum;
+        return p;
+    };
+    const std::vector<double> p = softmax(ref), q = softmax(logits);
+    double kl = 0;
+    for (int64_t i = 0; i < V; ++i)
+        if (p[i] > 0) kl += p[i] * std::log(p[i] / q[i]);
+
+    auto top5 = [V](const std::vector<double>& pr) {
         std::vector<int64_t> idx(V);
         for (int64_t i = 0; i < V; ++i) idx[i] = i;
         std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(),
-                          [&](int64_t a, int64_t b) { return l[a] > l[b]; });
+                          [&](int64_t a, int64_t b) { return pr[a] > pr[b]; });
         idx.resize(5);
         return idx;
     };
-    const auto ours = top5(logits), theirs = top5(ref);
+    const auto theirs = top5(p), ours = top5(q);
+    std::printf("      KL(PyTorch fp32 || int8) = %.5f nats\n      top 5   PyTorch fp32         int8\n", kl);
+    for (int k = 0; k < 5; ++k)
+        std::printf("      %d     %6lld (%.3f)       %6lld (%.3f)\n", k + 1,
+                    static_cast<long long>(theirs[k]), p[theirs[k]],
+                    static_cast<long long>(ours[k]), q[ours[k]]);
     EXPECT_EQ(ours[0], theirs[0]);
-    int shared = 0;
-    for (int64_t a : ours) shared += static_cast<int>(std::count(theirs.begin(), theirs.end(), a));
-    EXPECT_GE(shared, 4);
-    double max_err = 0;
-    for (int64_t i = 0; i < V; ++i) max_err = std::max(max_err, double(std::fabs(logits[i] - ref[i])));
-    std::printf("      int8 vs PyTorch fp32: max logit error %.3f, top-5 shared %d/5\n", max_err,
-                shared);
+    EXPECT_LT(kl, 0.05);
 }
