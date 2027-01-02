@@ -38,6 +38,7 @@ constexpr const char* kUsage = R"(usage: llm --prompt TEXT [options]
   -j, --threads N         threads for the matmuls and attention
                           (default: half the hardware threads, i.e. about one per core)
       --greedy            always take the likeliest token (same as --temperature 0)
+      --int8              store the matmul weights as int8 (4x fewer bytes per token)
       --no-stop           keep going past <|endoftext|>
   -h, --help              show this help
 )";
@@ -53,6 +54,7 @@ struct Options {
     bool have_seed = false;
     bool stop_at_eos = true;
     int threads = std::max(1, engine::ThreadPool::hardware_threads() / 2);
+    bool int8 = false;
 };
 
 struct UsageError : std::runtime_error {
@@ -100,6 +102,8 @@ Options parse_args(int argc, char** argv) {
             if (o.threads < 1) throw UsageError("--threads must be at least 1");
         } else if (a == "--greedy") {
             o.temperature = 0.0f;
+        } else if (a == "--int8") {
+            o.int8 = true;
         } else if (a == "--no-stop") {
             o.stop_at_eos = false;
         } else {
@@ -125,6 +129,7 @@ int main(int argc, char** argv) {
     try {
         engine::ThreadPool pool(opt.threads);
         engine::Gpt2 model(opt.model_dir);
+        if (opt.int8) model.quantize_int8();
         model.set_thread_pool(&pool);
         const engine::BpeTokenizer tokenizer = engine::BpeTokenizer::from_dir(opt.model_dir);
         engine::Sampler sampler({opt.temperature, opt.top_k, opt.seed});

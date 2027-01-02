@@ -127,6 +127,21 @@ void Gpt2::load_weights() {
     lm_head_ = cfg_.tie_embeddings ? wte_ : weight("lm_head.weight", {V, C}, false);
 }
 
+void Gpt2::quantize_int8() {
+    if (is_int8()) return;
+    const int64_t V = cfg_.vocab_size, C = cfg_.dim, H = cfg_.hidden_dim;
+    using quant::Axis;
+    std::vector<LayerInt8> q;
+    q.reserve(layers_.size());
+    for (const LayerWeights& w : layers_)
+        q.push_back({quant::quantize(w.c_attn_w, C, 3 * C, Axis::Columns),
+                     quant::quantize(w.attn_proj_w, C, C, Axis::Columns),
+                     quant::quantize(w.c_fc_w, C, H, Axis::Columns),
+                     quant::quantize(w.mlp_proj_w, H, C, Axis::Columns)});
+    q_lm_head_ = quant::quantize(lm_head_, V, C, Axis::Rows);
+    q_layers_ = std::move(q);  // last: is_int8() turns true only once everything is ready
+}
+
 RunState Gpt2::make_run_state(int64_t max_tokens) const {
     if (max_tokens == 0) max_tokens = cfg_.max_seq_len;
     if (max_tokens < 0 || max_tokens > cfg_.max_seq_len)
@@ -195,13 +210,23 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
         for (int64_t i = 0; i < C; ++i) xt[i] = te[i] + pe[i];
     }
 
+    // One matmul with float or, after quantize_int8(), int8 weights.
+    auto linear = [&](float* out, const float* in, const float* wf, const quant::Int8Matrix* wq,
+                      const float* bias, int64_t in_dim, int64_t out_dim) {
+        if (wq)
+            ops::matmul_int8(out, in, *wq, bias, T, pool_);
+        else
+            ops::matmul(out, in, wf, bias, T, in_dim, out_dim, pool_);
+    };
+
     // ---- 2. Transformer blocks ----
     for (int64_t l = 0; l < cfg_.n_layers; ++l) {
         const LayerWeights& w = layers_[static_cast<size_t>(l)];
+        const LayerInt8* q = is_int8() ? &q_layers_[static_cast<size_t>(l)] : nullptr;
 
         // Attention half: x = x + c_proj(attention(c_attn(ln_1(x))))
         ops::layernorm(xn, x, w.ln_1_w, w.ln_1_b, T, C, eps);
-        ops::matmul(qkv, xn, w.c_attn_w, w.c_attn_b, T, C, 3 * C, pool_);
+        linear(qkv, xn, w.c_attn_w, q ? &q->c_attn : nullptr, w.c_attn_b, C, 3 * C);
         // Save the new tokens' keys and values in the cache (rows pos .. pos+T-1), then
         // attend over every cached position. Earlier positions come from earlier calls.
         float* kc = s.kv.k(l);
@@ -212,14 +237,14 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
             std::copy(row + 2 * C, row + 3 * C, vc + (pos + t) * C);
         }
         ops::attention_with_cache(y, qkv, kc, vc, att, T, pos, C, cfg_.n_heads, pool_);
-        ops::matmul(proj, y, w.attn_proj_w, w.attn_proj_b, T, C, C, pool_);
+        linear(proj, y, w.attn_proj_w, q ? &q->attn_proj : nullptr, w.attn_proj_b, C, C);
         for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
 
         // MLP half: x = x + mlp_proj(gelu(c_fc(ln_2(x))))
         ops::layernorm(xn, x, w.ln_2_w, w.ln_2_b, T, C, eps);
-        ops::matmul(hid, xn, w.c_fc_w, w.c_fc_b, T, C, H, pool_);
+        linear(hid, xn, w.c_fc_w, q ? &q->c_fc : nullptr, w.c_fc_b, C, H);
         ops::gelu_tanh(hid, hid, T * H);
-        ops::matmul(proj, hid, w.mlp_proj_w, w.mlp_proj_b, T, H, C, pool_);
+        linear(proj, hid, w.mlp_proj_w, q ? &q->mlp_proj : nullptr, w.mlp_proj_b, H, C);
         for (int64_t i = 0; i < T * C; ++i) x[i] += proj[i];
 
         if (s.after_layer) s.after_layer(l, x, T);
@@ -232,7 +257,10 @@ void Gpt2::forward(std::span<const int32_t> tokens, int64_t pos, RunState& s,
     const int64_t first = all_positions ? 0 : T - 1;
     const int64_t rows = T - first;
     ops::layernorm(xn + first * C, x + first * C, ln_f_w_, ln_f_b_, rows, C, eps);
-    ops::matmul_bt(logits.data(), xn + first * C, lm_head_, nullptr, rows, C, V, pool_);
+    if (is_int8())
+        ops::matmul_bt_int8(logits.data(), xn + first * C, q_lm_head_, nullptr, rows, pool_);
+    else
+        ops::matmul_bt(logits.data(), xn + first * C, lm_head_, nullptr, rows, C, V, pool_);
 
     // Positions 0 .. end-1 are now valid in the cache (anything after them is stale).
     s.kv.set_length(end);

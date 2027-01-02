@@ -61,6 +61,7 @@ constexpr const char* kUsage =
     "  -r, --runs N           runs per length; the median is reported (default: 5)\n"
     "  -j, --threads LIST     thread counts to measure, comma-separated (default: 1)\n"
     "      --no-kv-cache      re-run the whole sequence every step (the opt-0-naive way)\n"
+    "      --int8             int8 matmul weights (Day 27)\n"
     "  -h, --help\n";
 
 struct Options {
@@ -70,6 +71,7 @@ struct Options {
     int decode = 4;
     int runs = 5;
     bool kv_cache = true;
+    bool int8 = false;
 };
 
 int parse_int(std::string_view s, const char* what) {
@@ -115,6 +117,8 @@ Options parse_args(int argc, char** argv) {
             opt.runs = parse_int(value(), "--runs");
         } else if (a == "--no-kv-cache") {
             opt.kv_cache = false;
+        } else if (a == "--int8") {
+            opt.int8 = true;
         } else {
             throw std::invalid_argument("unknown option '" + std::string(a) + "'");
         }
@@ -166,6 +170,7 @@ int main(int argc, char** argv) {
         using clock = std::chrono::steady_clock;
         const auto t_load = clock::now();
         engine::Gpt2 model(opt.model_dir);
+        if (opt.int8) model.quantize_int8();
         const engine::BpeTokenizer tok = engine::BpeTokenizer::from_dir(opt.model_dir);
         const double load_ms =
             std::chrono::duration<double, std::milli>(clock::now() - t_load).count();
@@ -183,7 +188,10 @@ int main(int argc, char** argv) {
         std::printf("model    %s\n", cfg.describe().c_str());
         std::printf("cpu      %s (%u hardware threads)\n",
                     cpu_name().c_str(), std::thread::hardware_concurrency());
-        std::printf("load     %.0f ms (config, weights, tokenizer)\n", load_ms);
+        std::printf("load     %.0f ms (config, weights, tokenizer%s)\n", load_ms,
+                    opt.int8 ? ", int8 quantization" : "");
+        std::printf("weights  %s\n", opt.int8 ? "int8 matmuls, one scale per output channel"
+                                              : "fp32");
         std::printf("method   prompt of L tokens, then %d+1 greedy tokens; median of %d runs; "
                     "KV cache %s\n\n",
                     opt.decode, opt.runs, opt.kv_cache ? "on" : "off (--no-kv-cache)");

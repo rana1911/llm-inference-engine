@@ -32,6 +32,7 @@
 #include "loader/config.h"
 #include "loader/safetensors.h"
 #include "model/model.h"
+#include "quant/quantize.h"
 #include "runtime/run_state.h"
 #include "runtime/thread_pool.h"
 
@@ -65,6 +66,13 @@ public:
     // thread. The pool must outlive every forward() call. Results are bit-identical
     // for any number of threads.
     void set_thread_pool(ThreadPool* pool) { pool_ = pool; }
+
+    // Store the matmul weights as int8 from now on (Day 27): the 4 per layer and the
+    // output layer, each with a scale per output channel. Decoding reads every weight once
+    // per token, so it then reads about 124 MB instead of 494 MB. Embeddings, biases and
+    // LayerNorm stay float. Takes about a second; call it once, before generating.
+    void quantize_int8();
+    bool is_int8() const { return !q_layers_.empty(); }
 
     // "" or "transformer." — which naming style the weights file uses.
     const std::string& weight_prefix() const { return prefix_; }
@@ -104,6 +112,13 @@ private:
     const float* lm_head_ = nullptr;  // [V, C]  = wte_ when embeddings are tied (GPT-2)
     ThreadPool* pool_ = nullptr;      // not owned
     std::vector<LayerWeights> layers_;
+
+    // int8 copies of the matmul weights, after quantize_int8() (empty before).
+    struct LayerInt8 {
+        quant::Int8Matrix c_attn, attn_proj, c_fc, mlp_proj;
+    };
+    std::vector<LayerInt8> q_layers_;
+    quant::Int8Matrix q_lm_head_;
 };
 
 // Compile-time checks (fail the build, not a test, if someone breaks them):
