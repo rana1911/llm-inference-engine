@@ -30,6 +30,8 @@
 
 #include "core/tensor.h"
 #include "ops/matmul_avx2.h"
+#include "ops/matmul_int8.h"
+#include "quant/quantize.h"
 #include "runtime/thread_pool.h"
 
 namespace engine::ops {
@@ -171,6 +173,27 @@ inline void matmul_bt(float* out, const float* x, const float* w, const float* b
     if (!pool) return avx2::matmul_bt_cols(out, x, w, bias, T, C, N, 0, N);
     pool->parallel_for(N, [&](int64_t b, int64_t e) {
         avx2::matmul_bt_cols(out, x, w, bias, T, C, N, b, e);
+    });
+}
+
+// The same two with int8 weights (Day 27): w is [C, OC] with a scale per column for
+// matmul_int8, [N, C] with a scale per row for matmul_bt_int8 (quant::quantize with
+// Axis::Columns and Axis::Rows). Results equal matmul / matmul_bt on dequantize(w).
+inline void matmul_int8(float* out, const float* x, const quant::Int8Matrix& w,
+                        const float* bias, int64_t T, ThreadPool* pool = nullptr) {
+    const int64_t C = w.rows, OC = w.cols;
+    if (!pool) return int8::matmul_cols(out, x, w.q.data(), w.scale.data(), bias, T, C, OC, 0, OC);
+    pool->parallel_for(OC, [&](int64_t b, int64_t e) {
+        int8::matmul_cols(out, x, w.q.data(), w.scale.data(), bias, T, C, OC, b, e);
+    });
+}
+
+inline void matmul_bt_int8(float* out, const float* x, const quant::Int8Matrix& w,
+                           const float* bias, int64_t T, ThreadPool* pool = nullptr) {
+    const int64_t N = w.rows, C = w.cols;
+    if (!pool) return int8::matmul_bt_cols(out, x, w.q.data(), w.scale.data(), bias, T, C, N, 0, N);
+    pool->parallel_for(N, [&](int64_t b, int64_t e) {
+        int8::matmul_bt_cols(out, x, w.q.data(), w.scale.data(), bias, T, C, N, b, e);
     });
 }
 

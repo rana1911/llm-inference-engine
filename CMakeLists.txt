@@ -44,10 +44,12 @@ add_library(engine
   src/generate/generator.cpp
   src/runtime/thread_pool.cpp
   src/ops/matmul_avx2.cpp
+  src/ops/matmul_int8.cpp
   src/quant/quantize.cpp)
 target_include_directories(engine PUBLIC src)
 # Only the AVX2 kernels get AVX2 and FMA (Day 24); everything else keeps plain float math.
-set_source_files_properties(src/ops/matmul_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+set_source_files_properties(src/ops/matmul_avx2.cpp src/ops/matmul_int8.cpp
+                            PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
 find_package(Threads REQUIRED)  # std::thread (the thread pool)
 target_link_libraries(engine PUBLIC nlohmann_json::nlohmann_json Threads::Threads)
 
