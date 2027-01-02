@@ -38,6 +38,9 @@ of context.
 | opt-4-avx2 (8 threads) | 1194166 | 32 | 45.7 | 19.0 | 52.71 |
 | opt-4-avx2 (8 threads) | 1194166 | 128 | 137.7 | 20.6 | 48.49 |
 | opt-4-avx2 (8 threads) | 1194166 | 512 | 662.3 | 21.5 | 46.43 |
+| opt-5-int8 (8 threads) | 95dc91e | 32 | 41.8 | 17.8 | 56.32 |
+| opt-5-int8 (8 threads) | 95dc91e | 128 | 115.9 | 14.9 | 67.28 |
+| opt-5-int8 (8 threads) | 95dc91e | 512 | 576.0 | 21.6 | 46.20 |
 
 **opt-0-naive:** no KV cache, so every new token re-runs the whole sequence: decode at
 context L costs about as much as a prefill of L tokens, and gets slower as the text
@@ -95,6 +98,53 @@ day after opt-3, so small differences (decode at 8 threads) include day-to-day v
 | 8 | 32 | 84.8 | 45.7 | 1.86x | 22.2 | 19.0 |
 | 8 | 128 | 273.8 | 137.7 | 1.99x | 24.8 | 20.6 |
 | 8 | 512 | 1106.3 | 662.3 | 1.67x | 27.2 | 21.5 |
+
+**opt-5-int8:** the 4 matmul weights of every layer and the output layer are stored as
+int8 (one byte per weight plus one float scale per channel) and turned back into floats in
+registers right before each multiply-add. Decoding reads every weight once per token, so
+it now reads **124 MB of weights per token instead of 494 MB**. Embeddings, biases,
+LayerNorm and the KV cache stay fp32.
+
+Measured on Jan 2 with `bench_generate --int8` right after the same build in fp32
+(`bench/raw/opt-5-int8_fp32.txt` and `opt-5-int8_generate.txt`):
+
+| Threads | Context L | fp32 prefill (ms) | int8 prefill (ms) | fp32 decode (ms/token) | int8 decode (ms/token) | Decode speed-up |
+|---|---|---|---|---|---|---|
+| 1 | 32 | 113.7 | 82.4 | 24.6 | 14.9 | 1.65x |
+| 1 | 128 | 387.1 | 314.0 | 28.2 | 12.8 | **2.20x** |
+| 1 | 512 | 1809.1 | 1773.0 | 29.4 | 23.1 | 1.27x |
+| 8 | 32 | 50.4 | 41.8 | 23.8 | 17.8 | 1.34x |
+| 8 | 128 | 123.1 | 115.9 | 23.6 | 14.9 | 1.58x |
+| 8 | 512 | 574.8 | 576.0 | 25.4 | 21.6 | 1.18x |
+
+- **Decode** is 1.2-2.2x faster, as expected from a quarter of the weight bytes. The gain
+  shrinks with context: at L = 512 attention reads about 38 MB of fp32 keys and values per
+  token and does its dot products in scalar code, so it now takes a large share of each
+  token. That is the next bottleneck.
+- **1 thread beats 8 for int8 decode at L = 128** (12.8 against 14.9 ms): with 4x fewer
+  bytes, one core comes close to the memory speed, and 8 threads add about 60 thread-pool
+  handoffs per token and wait for the slowest thread, which may be on an efficiency core.
+- **Prefill** barely changes: each block of weights is reused by every prompt token, so
+  prefill is limited by arithmetic, not by reading weights. Short prompts gain a little
+  (113.7 → 82.4 ms at L = 32, 1 thread) because the output layer still reads all of `wte`.
+- **Load** goes from 67 to 358 ms: quantizing 124M weights takes about 0.3 s at startup.
+- The fp32 rows are faster than the `opt-4-avx2` rows above because of the Day 25 packing
+  (prefill at L = 512 with 8 threads: 662 → 575 ms).
+
+**Quality.** `Gpt2VsPyTorch.Int8KeepsPyTorchsPrediction` compares int8's next-token
+probabilities with PyTorch's fp32 on the test prompt. The first version, with one scale
+per vocabulary row for the output layer, gave KL 0.188 and cut the top token's
+probability from 0.436 to 0.184. `tools/int8_check.py` rounded each group of weights on
+its own: the 48 per-layer matmuls gave KL 0.0017 and the output layer alone 0.214. A few
+of GPT-2's 768 hidden dimensions are outliers in `wte`, and with one scale per row they
+made every other weight in the row coarse. With one scale per hidden dimension the output
+layer gives KL 0.0019, and the whole int8 model **KL 0.0018**: the same top token with
+0.440 (fp32: 0.436) and the same top 4 in the same order.
+
+**Checkpoint (Day 27: 3-5x faster than Dec 21, int8 working).** Against `opt-0-naive`
+at L = 512, prefill is **9.3x faster** (5329 → 576 ms with 8 threads) and decode **251x**
+(5413 → 21.6 ms per token); the fastest decode, 12.8 ms (78 tokens/s), is int8 on 1 thread
+at L = 128.
 
 ### Thread scaling (`opt-2-threads`, d15597f)
 
