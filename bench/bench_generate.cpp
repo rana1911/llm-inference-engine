@@ -190,7 +190,7 @@ int main(int argc, char** argv) {
                     cpu_name().c_str(), std::thread::hardware_concurrency());
         std::printf("load     %.0f ms (config, weights, tokenizer%s)\n", load_ms,
                     opt.int8 ? ", int8 quantization" : "");
-        std::printf("weights  %s\n", opt.int8 ? "int8 matmuls, one scale per output channel"
+        std::printf("weights  %s\n", opt.int8 ? "int8 matmuls, one scale per channel"
                                               : "fp32");
         std::printf("method   prompt of L tokens, then %d+1 greedy tokens; median of %d runs; "
                     "KV cache %s\n\n",
